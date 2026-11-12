@@ -187,16 +187,17 @@ async def test_shopee_error_stops_the_shop_report():
 
 # --------------------------------------------------------------------- returns
 
-def returned(return_sn, created, refund, reason, items):
+def returned(return_sn, created, refund, reason, items, status="ACCEPTED"):
     return {"return_sn": return_sn, "create_time": created, "refund_amount": refund, "reason": reason,
-            "status": "ACCEPTED", "item": items}
+            "status": status, "item": items}
 
 
 async def test_returns_rows_skus_reasons_and_pages():
     red = {"name": "Kaos", "item_sku": "KAOS", "variation_sku": "SKU-RED", "amount": 2}
     mug = {"name": "Mug", "item_sku": "MUG-1", "variation_sku": "", "amount": 1}
     pages = {
-        "0": ok({"more": True, "return": [returned("R1", wib(1, 23, 59, 59), 100000.0, "PHYSICAL_DMG", [red]),
+        "0": ok({"more": True, "return": [returned("R0", wib(1), 50000, "CHANGE_MIND", [red], status="CANCELLED"),
+                                          returned("R1", wib(1, 23, 59, 59), 100000.0, "PHYSICAL_DMG", [red]),
                                           returned("R2", wib(2, 0, 0, 0), 30000, "NOT_RECEIPT", [mug])]}),
         # R2 again: a repeated entry is counted once.
         "1": ok({"more": False, "return": [returned("R2", wib(2, 0, 0, 0), 30000, "NOT_RECEIPT", [mug]),

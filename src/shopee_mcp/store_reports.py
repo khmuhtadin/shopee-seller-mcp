@@ -155,7 +155,8 @@ async def returns(execute: Execute, shop: dict, d_from: date, d_to: date) -> dic
                 "page_no": str(page_no), "page_size": str(PAGE_SIZE),
                 "create_time_from": time_from, "create_time_to": time_to})
             for entry in page.get("return", []):
-                if entry["return_sn"] in seen:
+                # A request the buyer withdrew is not a return.
+                if entry["return_sn"] in seen or entry["status"] == "CANCELLED":
                     continue
                 seen.add(entry["return_sn"])
                 day = _day(entry["create_time"])

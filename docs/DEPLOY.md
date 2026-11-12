@@ -213,11 +213,17 @@ Put them in the same root-owned `0600` environment file as the partner credentia
 | `GET /api/dashboard/shops` | `{"shops": [{alias, env, shop_id, shop_name, status, auth_expires_at, refresh_expires_at, source}], "invites": [{id, label, env, status, created_at, expires_at, aliases}], "environments": ["live", "sandbox"]}` |
 | `POST /api/dashboard/invites` with `{"label"?, "ttl"?: "1h"\|"24h"\|"3d"\|"7d", "env"?: "live"\|"sandbox", "return_to_dashboard"?: bool}` | `201 {id, url, expires_at, env, label}`; `url` is the invite link (shown once) |
 | `DELETE /api/dashboard/invites/<id>` | `{"ok": true}` or `404` |
+| `GET /api/dashboard/orders-daily?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"rows": [{shop_id, shop_name, date, channel, orders_created, gmv_created, orders_paid, gmv_paid, orders_cancelled, gmv_cancelled, orders_completed, gmv_completed, items_sold}], "skus": [{shop_id, shop_name, date, sku, product, qty, gmv}], "cancel_reasons": [{shop_id, shop_name, date, reason, orders}], "errors"?: [{shop_id, error}]}` |
+| `GET /api/dashboard/returns?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"rows": [{shop_id, shop_name, date, returns, refund_amount}], "skus": [{shop_id, shop_name, date, sku, product, qty}], "reasons": [{shop_id, shop_name, date, reason, returns}], "errors"?: [...]}` |
+| `GET /api/dashboard/products` | `{"rows": [{shop_id, shop_name, item_id, model_id, sku, name, variant, price, stock, status}], "errors"?: [...]}`; one row per variant |
 
 - Header `Authorization: Bearer <token>`. MCP OAuth and static tokens are not accepted here. Missing or wrong token: `401 {"error": "unauthorized"}`; repeated failures are throttled (`429`). Without a configured token every route answers `404`.
 - `env` defaults to `live` when live partner credentials are configured; `ttl` defaults to `24h`. Validation errors return `400 {"error": "..."}`. Times are Unix epoch seconds.
 - With `return_to_dashboard: true` (requires `SHOPEE_MCP_DASHBOARD_URL`), the invitee's final page shows a *Back to dashboard* link to `<SHOPEE_MCP_DASHBOARD_URL>?shopee=connected&added=<n>&failed=<m>`, or `?shopee=failed` when nothing could be connected. Use it when the person approving is at your dashboard; leave it off for invites sent to outside sellers.
 - Example: `curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"label":"store-a owner","return_to_dashboard":true}' https://mcp.example.com/api/dashboard/invites`
+- The three reports cover every live shop, one after another; sandbox shops are left out. A shop that fails is listed in `errors` and the others are still reported. `from` and `to` are inclusive days in WIB (UTC+7), at most 92 days.
+- `date` is the day the order or return request was created. `orders_created` counts every order, `orders_paid` the paid ones (including those cancelled later, and cash-on-delivery orders once confirmed). `gmv` is price after seller discount times quantity, in whole rupiah; Shopee does not break a bundle-deal discount down per item, so those lines are not exact. `skus` covers paid orders only and uses the variant SKU, or the parent SKU when the variant has none.
+- Shopee has no bulk order export: 1,000 orders cost about 30 requests (10 list pages and 20 detail batches), made in sequence. Ask for a day or a few days per call on busy shops so the answer arrives within the proxy timeout.
 
 ## Operator commands
 
@@ -246,5 +252,5 @@ In a container, prefix with `docker exec -it shopee-mcp` (or use the platform sh
 | `GET/POST /admin/shops` | Operator shop onboarding (passphrase, CSRF, throttling) |
 | `GET/POST /invite/<token>` | Invite landing page for a remote seller (throttled; single use) |
 | `GET /callback` | Completes an invite or "Add shop" flow; otherwise a static page for the CLI flow |
-| `GET /api/dashboard/shops`, `POST /api/dashboard/invites`, `DELETE /api/dashboard/invites/<id>` | Optional dashboard API (own bearer token; see [Dashboard API](#dashboard-api-optional)) |
+| `GET /api/dashboard/shops`, `POST /api/dashboard/invites`, `DELETE /api/dashboard/invites/<id>`, `GET /api/dashboard/orders-daily`, `/returns`, `/products` | Optional dashboard API (own bearer token; see [Dashboard API](#dashboard-api-optional)) |
 | `GET /healthz` | Liveness check |

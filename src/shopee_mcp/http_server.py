@@ -25,7 +25,8 @@ proxy networks (``--trusted-proxy``).
   callbacks open a shop picker); otherwise a static page for the
   ``shopee-auth`` CLI flow.
 * ``/api/dashboard/*`` - optional server-to-server JSON API for an operator
-  dashboard (list shops and invites, create and revoke invite links). Enabled
+  dashboard (list shops and invites, create and revoke invite links, daily
+  order, return and listing reports of the live shops). Enabled
   only when ``SHOPEE_MCP_DASHBOARD_TOKEN`` (or ``..._FILE``) is set; it uses
   its own bearer token, never an MCP/OAuth token.
 * ``GET /healthz``.
@@ -85,6 +86,9 @@ INVITE_COOKIE_TTL = 3600
 DASHBOARD_API_PREFIX = "/api/dashboard"
 DASHBOARD_SHOPS_PATH = DASHBOARD_API_PREFIX + "/shops"
 DASHBOARD_INVITES_PATH = DASHBOARD_API_PREFIX + "/invites"
+DASHBOARD_ORDERS_DAILY_PATH = DASHBOARD_API_PREFIX + "/orders-daily"
+DASHBOARD_RETURNS_PATH = DASHBOARD_API_PREFIX + "/returns"
+DASHBOARD_PRODUCTS_PATH = DASHBOARD_API_PREFIX + "/products"
 DASHBOARD_TOKEN_MIN_LENGTH = 32
 # The dashboard API speaks "live"/"sandbox"; shop files and invites use "production"/"sandbox".
 _DASHBOARD_ENV_NAMES = {"production": "live", "sandbox": "sandbox"}
@@ -96,7 +100,8 @@ _INSTRUCTIONS = ("Read-only Shopee seller tools for operator-configured shops. C
 PASSPHRASE_LIMITER = anyio.CapacityLimiter(2)
 _LOGGED_PATHS = frozenset({
     "/mcp", "/mcp/", "/authorize", "/token", "/register", "/revoke", "/callback", "/healthz", ADMIN_PATH,
-    DASHBOARD_SHOPS_PATH, DASHBOARD_INVITES_PATH,
+    DASHBOARD_SHOPS_PATH, DASHBOARD_INVITES_PATH, DASHBOARD_ORDERS_DAILY_PATH, DASHBOARD_RETURNS_PATH,
+    DASHBOARD_PRODUCTS_PATH,
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
 })
@@ -340,6 +345,9 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_SHOPS_PATH, self.dashboard_shops, methods=["GET"]),
             Route(DASHBOARD_INVITES_PATH, self.dashboard_create_invite, methods=["POST"]),
             Route(DASHBOARD_INVITES_PATH + "/{invite_id}", self.dashboard_revoke_invite, methods=["DELETE"]),
+            Route(DASHBOARD_ORDERS_DAILY_PATH, self.dashboard_orders_daily, methods=["GET"]),
+            Route(DASHBOARD_RETURNS_PATH, self.dashboard_returns, methods=["GET"]),
+            Route(DASHBOARD_PRODUCTS_PATH, self.dashboard_products, methods=["GET"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1522,6 +1530,66 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
             return self._dashboard_json({"error": "not_found"}, 404)
         logger.info("invite link revoked through the dashboard API")
         return self._dashboard_json({"ok": True})
+
+    async def _dashboard_report(self, request: Request, report, keys: tuple[str, ...], *, dated: bool) -> Response:
+        """Run ``report`` for every live shop, one after another; a failing shop only adds to ``errors``."""
+        from .credentials import CredentialError
+        from .shop_admin import ShopAdminError
+        from .store_reports import ReportError, parse_range
+        from .transport import TransportError
+        denied = self._dashboard_guard(request)
+        if denied is not None:
+            return denied
+        days: tuple = ()
+        if dated:
+            try:
+                days = parse_range(request.query_params.get("from"), request.query_params.get("to"))
+            except ReportError as error:
+                return self._dashboard_json({"error": str(error)}, 400)
+        try:
+            shops = await anyio.to_thread.run_sync(self.shop_manager.describe_detailed)
+            invites = await anyio.to_thread.run_sync(self.shop_manager.invites.list_invites)
+        except (CredentialError, ShopAdminError, OSError):
+            return self._dashboard_json({"error": "The shops file could not be read."}, 500)
+        names = {alias: record["names"][alias] for record in reversed(invites)   # the newest invite wins
+                 for alias in record["shops"] if alias in record["names"]}
+        service = self.service
+        result: dict = {key: [] for key in keys}
+        errors = []
+        for row in shops:
+            if row["env"] != "production":
+                continue
+            alias = row["alias"]
+            shop = {"shop_id": str(row["shop_id"]), "shop_name": names.get(alias) or alias}
+
+            async def execute(api_name, api_request, alias=alias):
+                return await service._execute_read(alias, api_name, api_request)
+            try:
+                part = await report(execute, shop, *days)
+            except (ReportError, TransportError) as error:
+                errors.append({"shop_id": shop["shop_id"], "error": str(error)})
+            except Exception as error:
+                # Only the type: the text of an unexpected exception is never sent out.
+                logger.warning("dashboard report failed for one shop: %s", type(error).__name__)
+                errors.append({"shop_id": shop["shop_id"], "error": f"request_failed: {type(error).__name__}"})
+            else:
+                for key in keys:
+                    result[key].extend(part[key])
+        if errors:
+            result["errors"] = errors
+        return self._dashboard_json(result)
+
+    async def dashboard_orders_daily(self, request: Request) -> Response:
+        from .store_reports import orders_daily
+        return await self._dashboard_report(request, orders_daily, ("rows", "skus", "cancel_reasons"), dated=True)
+
+    async def dashboard_returns(self, request: Request) -> Response:
+        from .store_reports import returns
+        return await self._dashboard_report(request, returns, ("rows", "skus", "reasons"), dated=True)
+
+    async def dashboard_products(self, request: Request) -> Response:
+        from .store_reports import products
+        return await self._dashboard_report(request, products, ("rows",), dated=False)
 
     async def healthz(self, request: Request) -> Response:
         return JSONResponse({"status": "ok", "version": __version__}, headers={"Cache-Control": "no-store"})

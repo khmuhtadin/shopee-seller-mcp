@@ -25,8 +25,9 @@ proxy networks (``--trusted-proxy``).
   callbacks open a shop picker); otherwise a static page for the
   ``shopee-auth`` CLI flow.
 * ``/api/dashboard/*`` - optional server-to-server JSON API for an operator
-  dashboard (list shops and invites, create and revoke invite links, daily
-  order, return and listing reports of the live shops). Enabled
+  dashboard (list shops and invites, create and revoke invite links, order,
+  return and listing reports of the live shops answered from the store file
+  that ``shopee-mcp-http sync`` fills). Enabled
   only when ``SHOPEE_MCP_DASHBOARD_TOKEN`` (or ``..._FILE``) is set; it uses
   its own bearer token, never an MCP/OAuth token.
 * ``GET /healthz``.
@@ -72,6 +73,7 @@ from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportS
 from . import __version__
 from .http_auth import (DEFAULT_SCOPE, LOOPBACK_HOSTS, AuthStore, AuthStoreError, OAuthError, Principal,
                         hash_secret)
+from .store_reports import StoreDB, parse_range
 
 logger = logging.getLogger("shopee_mcp.http")
 
@@ -87,8 +89,11 @@ DASHBOARD_API_PREFIX = "/api/dashboard"
 DASHBOARD_SHOPS_PATH = DASHBOARD_API_PREFIX + "/shops"
 DASHBOARD_INVITES_PATH = DASHBOARD_API_PREFIX + "/invites"
 DASHBOARD_ORDERS_DAILY_PATH = DASHBOARD_API_PREFIX + "/orders-daily"
-DASHBOARD_RETURNS_PATH = DASHBOARD_API_PREFIX + "/returns"
+DASHBOARD_RETURNS_DAILY_PATH = DASHBOARD_API_PREFIX + "/returns-daily"
+DASHBOARD_REASONS_PATH = DASHBOARD_API_PREFIX + "/reasons"
+DASHBOARD_SKU_SALES_PATH = DASHBOARD_API_PREFIX + "/sku-sales"
 DASHBOARD_PRODUCTS_PATH = DASHBOARD_API_PREFIX + "/products"
+DASHBOARD_SYNC_STATUS_PATH = DASHBOARD_API_PREFIX + "/sync-status"
 DASHBOARD_TOKEN_MIN_LENGTH = 32
 # The dashboard API speaks "live"/"sandbox"; shop files and invites use "production"/"sandbox".
 _DASHBOARD_ENV_NAMES = {"production": "live", "sandbox": "sandbox"}
@@ -100,8 +105,8 @@ _INSTRUCTIONS = ("Read-only Shopee seller tools for operator-configured shops. C
 PASSPHRASE_LIMITER = anyio.CapacityLimiter(2)
 _LOGGED_PATHS = frozenset({
     "/mcp", "/mcp/", "/authorize", "/token", "/register", "/revoke", "/callback", "/healthz", ADMIN_PATH,
-    DASHBOARD_SHOPS_PATH, DASHBOARD_INVITES_PATH, DASHBOARD_ORDERS_DAILY_PATH, DASHBOARD_RETURNS_PATH,
-    DASHBOARD_PRODUCTS_PATH,
+    DASHBOARD_SHOPS_PATH, DASHBOARD_INVITES_PATH, DASHBOARD_ORDERS_DAILY_PATH, DASHBOARD_RETURNS_DAILY_PATH,
+    DASHBOARD_REASONS_PATH, DASHBOARD_SKU_SALES_PATH, DASHBOARD_PRODUCTS_PATH, DASHBOARD_SYNC_STATUS_PATH,
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
 })
@@ -287,12 +292,13 @@ class ShopeeHTTPApp:
                  clock: Callable[[], float] = time.time, register_limit_per_hour: int = 60,
                  trusted_proxies: list[str] | None = None, shop_manager: Any = None,
                  service_factory: Callable[[dict], tuple[Any, Any]] | None = None, registry: Any = None,
-                 dashboard_token: str | None = None, dashboard_url: str | None = None):
+                 dashboard_token: str | None = None, dashboard_url: str | None = None, store_db: Any = None):
         # ``service`` is swapped atomically when shops are added/removed; the MCP
         # server below always dispatches to the current one, so no restart is needed.
         self.service = service
         self.registry = registry if registry is not None else getattr(service, "registry", None)
         self.shop_manager = shop_manager
+        self.store_db = store_db   # StoreDB behind the dashboard reports; None without --store-file
         self.service_factory = service_factory
         self._retired: list[tuple[float, Any]] = []
         self._shops_lock = asyncio.Lock()  # serializes shop add/remove (one event loop)
@@ -346,8 +352,11 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_INVITES_PATH, self.dashboard_create_invite, methods=["POST"]),
             Route(DASHBOARD_INVITES_PATH + "/{invite_id}", self.dashboard_revoke_invite, methods=["DELETE"]),
             Route(DASHBOARD_ORDERS_DAILY_PATH, self.dashboard_orders_daily, methods=["GET"]),
-            Route(DASHBOARD_RETURNS_PATH, self.dashboard_returns, methods=["GET"]),
+            Route(DASHBOARD_RETURNS_DAILY_PATH, self.dashboard_returns_daily, methods=["GET"]),
+            Route(DASHBOARD_REASONS_PATH, self.dashboard_reasons, methods=["GET"]),
+            Route(DASHBOARD_SKU_SALES_PATH, self.dashboard_sku_sales, methods=["GET"]),
             Route(DASHBOARD_PRODUCTS_PATH, self.dashboard_products, methods=["GET"]),
+            Route(DASHBOARD_SYNC_STATUS_PATH, self.dashboard_sync_status, methods=["GET"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1531,65 +1540,70 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
         logger.info("invite link revoked through the dashboard API")
         return self._dashboard_json({"ok": True})
 
-    async def _dashboard_report(self, request: Request, report, keys: tuple[str, ...], *, dated: bool) -> Response:
-        """Run ``report`` for every live shop, one after another; a failing shop only adds to ``errors``."""
+    async def _dashboard_store(self, request: Request) -> tuple[Response | None, dict[str, str]]:
+        """``(error response, {})``, or ``(None, live shops)`` with the shops as ``shop_id -> shop_name``.
+
+        Only connected live shops are reported: rows of a removed shop stay in the file but are not shown.
+        """
         from .credentials import CredentialError
         from .shop_admin import ShopAdminError
-        from .store_reports import ReportError, parse_range
-        from .transport import TransportError
         denied = self._dashboard_guard(request)
         if denied is not None:
-            return denied
-        days: tuple = ()
-        if dated:
-            try:
-                days = parse_range(request.query_params.get("from"), request.query_params.get("to"))
-            except ReportError as error:
-                return self._dashboard_json({"error": str(error)}, 400)
+            return denied, {}
+        if self.store_db is None:
+            return self._dashboard_json({"error": "store reports are disabled on this server (--store-file)"}, 503), {}
         try:
             shops = await anyio.to_thread.run_sync(self.shop_manager.describe_detailed)
             invites = await anyio.to_thread.run_sync(self.shop_manager.invites.list_invites)
         except (CredentialError, ShopAdminError, OSError):
-            return self._dashboard_json({"error": "The shops file could not be read."}, 500)
+            return self._dashboard_json({"error": "The shops file could not be read."}, 500), {}
         names = {alias: record["names"][alias] for record in reversed(invites)   # the newest invite wins
                  for alias in record["shops"] if alias in record["names"]}
-        service = self.service
-        result: dict = {key: [] for key in keys}
-        errors = []
-        for row in shops:
-            if row["env"] != "production":
-                continue
-            alias = row["alias"]
-            shop = {"shop_id": str(row["shop_id"]), "shop_name": names.get(alias) or alias}
+        return None, {str(row["shop_id"]): names.get(row["alias"]) or row["alias"]
+                      for row in shops if row["env"] == "production"}
 
-            async def execute(api_name, api_request, alias=alias):
-                return await service._execute_read(alias, api_name, api_request)
-            try:
-                part = await report(execute, shop, *days)
-            except (ReportError, TransportError) as error:
-                errors.append({"shop_id": shop["shop_id"], "error": str(error)})
-            except Exception as error:
-                # Only the type: the text of an unexpected exception is never sent out.
-                logger.warning("dashboard report failed for one shop: %s", type(error).__name__)
-                errors.append({"shop_id": shop["shop_id"], "error": f"request_failed: {type(error).__name__}"})
-            else:
-                for key in keys:
-                    result[key].extend(part[key])
-        if errors:
-            result["errors"] = errors
-        return self._dashboard_json(result)
+    async def _dashboard_range_report(self, request: Request, report) -> Response:
+        """``{"rows": [...]}`` of one StoreDB range report (``from``/``to`` inclusive WIB days)."""
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        try:
+            days = parse_range(request.query_params.get("from"), request.query_params.get("to"))
+        except ValueError as error:
+            return self._dashboard_json({"error": str(error)}, 400)
+        rows = await anyio.to_thread.run_sync(report, self.store_db, *days)
+        return self._dashboard_json({"rows": [{"shop_name": shops[row["shop_id"]], **row}
+                                              for row in rows if row["shop_id"] in shops]})
 
     async def dashboard_orders_daily(self, request: Request) -> Response:
-        from .store_reports import orders_daily
-        return await self._dashboard_report(request, orders_daily, ("rows", "skus", "cancel_reasons"), dated=True)
+        return await self._dashboard_range_report(request, StoreDB.orders_daily)
 
-    async def dashboard_returns(self, request: Request) -> Response:
-        from .store_reports import returns
-        return await self._dashboard_report(request, returns, ("rows", "skus", "reasons"), dated=True)
+    async def dashboard_returns_daily(self, request: Request) -> Response:
+        return await self._dashboard_range_report(request, StoreDB.returns_daily)
+
+    async def dashboard_reasons(self, request: Request) -> Response:
+        return await self._dashboard_range_report(request, StoreDB.reasons)
+
+    async def dashboard_sku_sales(self, request: Request) -> Response:
+        return await self._dashboard_range_report(request, StoreDB.sku_sales)
 
     async def dashboard_products(self, request: Request) -> Response:
-        from .store_reports import products
-        return await self._dashboard_report(request, products, ("rows",), dated=False)
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        shop_id = request.query_params.get("shop_id")
+        if shop_id not in shops:
+            return self._dashboard_json({"error": "shop_id must be a connected live shop."}, 400)
+        return self._dashboard_json(await anyio.to_thread.run_sync(self.store_db.products, shop_id))
+
+    async def dashboard_sync_status(self, request: Request) -> Response:
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        status = await anyio.to_thread.run_sync(self.store_db.sync_status)
+        never = {"synced_at": None, "error": None, "oldest_date": None}
+        return self._dashboard_json({"shops": [{"shop_id": shop_id, "shop_name": shop_name,
+                                                **status.get(shop_id, never)} for shop_id, shop_name in shops.items()]})
 
     async def healthz(self, request: Request) -> Response:
         return JSONResponse({"status": "ok", "version": __version__}, headers={"Cache-Control": "no-store"})
@@ -1628,8 +1642,26 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(prog="shopee-mcp-http", description="Remote HTTP mode for the read-only multi-shop Shopee MCP server")
     commands = result.add_subparsers(dest="command", required=True)
 
+    def service_options(sub):
+        """Options that build the shop service: the same for ``serve`` and ``sync``."""
+        sub.add_argument("--shops-file", type=Path, required=True, help="Owner-only multi-shop alias config (absolute path)")
+        sub.add_argument("--context", default="multi")
+        sub.add_argument("--catalog", type=Path)
+        sub.add_argument("--module", action="append")
+        sub.add_argument("--endpoint", action="append")
+        sub.add_argument("--artifact-dir", type=Path)
+        sub.add_argument("--timeout", type=float, default=30.0)
+        sub.add_argument("--concurrency", type=int, default=4)
+        sub.add_argument("--max-response-bytes", type=int, default=8_000_000)
+        sub.add_argument("--inline-bytes", type=int, default=24_000)
+        sub.add_argument("--artifact-ttl", type=int, default=3600)
+        sub.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
+
     serve = commands.add_parser("serve", help="Serve MCP over Streamable HTTP (127.0.0.1 unless --host is given)")
-    serve.add_argument("--shops-file", type=Path, required=True, help="Owner-only multi-shop alias config (absolute path)")
+    service_options(serve)
+    serve.add_argument("--store-file", type=Path, default=None,
+                       help="Owner-only SQLite file filled by 'sync' (absolute path; created if missing). "
+                            "Enables the dashboard order, return and listing reports")
     serve.add_argument("--auth-file", type=Path, required=True, help="Owner-only SQLite auth database (absolute path; created if missing)")
     serve.add_argument("--public-url", required=True, help="Public base URL, e.g. https://mcp.example.com")
     serve.add_argument("--host", default="127.0.0.1",
@@ -1647,18 +1679,13 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--access-token-ttl", type=int, default=24 * 3600)
     serve.add_argument("--refresh-token-ttl", type=int, default=90 * 24 * 3600)
     serve.add_argument("--refresh-grace", type=int, default=120)
-    serve.add_argument("--context", default="multi")
-    serve.add_argument("--catalog", type=Path)
-    serve.add_argument("--module", action="append")
-    serve.add_argument("--endpoint", action="append")
-    serve.add_argument("--artifact-dir", type=Path)
-    serve.add_argument("--timeout", type=float, default=30.0)
-    serve.add_argument("--concurrency", type=int, default=4)
-    serve.add_argument("--max-response-bytes", type=int, default=8_000_000)
-    serve.add_argument("--inline-bytes", type=int, default=24_000)
-    serve.add_argument("--artifact-ttl", type=int, default=3600)
-    serve.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
     serve.add_argument("--allow-write", action="append", default=[], help=argparse.SUPPRESS)
+
+    sync = commands.add_parser("sync", help="Copy orders, returns and listings of the live shops into the store "
+                                            "file, then exit (run it from a timer)")
+    service_options(sync)
+    sync.add_argument("--store-file", type=Path, required=True,
+                      help="Owner-only SQLite file for the dashboard reports (absolute path; created if missing)")
 
     def auth_file(sub):
         sub.add_argument("--auth-file", type=Path, required=True, help="Owner-only SQLite auth database (absolute path)")
@@ -1778,7 +1805,8 @@ async def _serve(args) -> int:
         print("note: the dashboard API is enabled but --disable-admin is set; it will answer 503", file=sys.stderr)
     app = create_app(service, store, args.public_url, client_ip_header=args.client_ip_header,
                      trusted_proxies=args.trusted_proxy, shop_manager=shop_manager, service_factory=factory,
-                     registry=registry, dashboard_token=dashboard_token, dashboard_url=dashboard_url)
+                     registry=registry, dashboard_token=dashboard_token, dashboard_url=dashboard_url,
+                     store_db=StoreDB(args.store_file) if args.store_file else None)
     try:
         config = uvicorn.Config(app, host=args.host, port=args.port, lifespan="on", access_log=False,
                                 proxy_headers=False, server_header=False, log_level=args.log_level,
@@ -1788,6 +1816,29 @@ async def _serve(args) -> int:
         await app.aclose()
         artifacts.cleanup(all_records=True)
     return 0
+
+
+async def _sync(args) -> int:
+    from .multi_shop import load_shop_config
+    from .store_sync import sync_all
+
+    db = StoreDB(args.store_file)
+    factory, _ = _build_service(args)
+    service, registry = factory(load_shop_config(args.shops_file))
+    if registry is None:   # no shops connected yet
+        return 0
+    try:
+        failed = await sync_all(service, registry, db)
+    finally:
+        await registry.close()
+    return 1 if failed else 0
+
+
+def _configure_logging(level: str) -> None:
+    logging.basicConfig(level=getattr(logging, level.upper()), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # httpx logs full request URLs (including Shopee access tokens) at INFO.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def validate_serve_args(args) -> None:
@@ -1823,11 +1874,11 @@ def run(args) -> int:
     if args.command == "serve":
         validate_serve_args(args)
         dashboard_settings_from_env()   # fail fast on an invalid dashboard token or URL
-        logging.basicConfig(level=getattr(logging, args.log_level.upper()), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-        # httpx logs full request URLs (including Shopee access tokens) at INFO.
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        _configure_logging(args.log_level)
         return asyncio.run(_serve(args))
+    if args.command == "sync":
+        _configure_logging(args.log_level)
+        return asyncio.run(_sync(args))
 
     store = AuthStore(args.auth_file, create=True)
     if args.command == "token":

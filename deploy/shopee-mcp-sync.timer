@@ -1,0 +1,9 @@
+[Unit]
+Description=Shopee Seller MCP: sync the store file every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

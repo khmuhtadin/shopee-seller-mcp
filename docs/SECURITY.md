@@ -69,6 +69,7 @@ The per-client part of the passphrase throttle needs the real client address.
 | Shops map | `shops.json` | `0600`, aliases and paths only |
 | Invite links | `<data-dir>/invites.json` | `0600`, SHA-256 token hashes and metadata only |
 | Auth database | `auth.db` | `0600`, hashes only |
+| Store file (dashboard reports) | `--store-file` | `0600`; order numbers, days, statuses, amounts, SKUs and product names. No tokens, no buyer data |
 | Partner credentials | server environment | never sent to browsers or clients |
 
 Files are access-controlled but **not encrypted**. Protect the host, volume snapshots and backups. Rotate the partner key in the Shopee console if a disk or backup is exposed, then re-add shops.

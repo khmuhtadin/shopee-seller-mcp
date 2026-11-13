@@ -1,213 +1,198 @@
-"""Order, return and listing reports for the dashboard API, built on raw Open Platform responses.
+"""SQLite file behind the dashboard reports: orders, returns and listings of the live shops.
 
-Like ``ads_summary``, the module never talks to the network itself. Callers inject
-``execute``, an async callback ``(api_name, request) -> raw Shopee payload`` already
-bound to one shop, and ``shop``, the ``{"shop_id", "shop_name"}`` pair copied into every row.
+``shopee-mcp-http sync`` (``store_sync``) polls Shopee and writes this file; the HTTP server
+only reads it, so a report never waits for Shopee. Rows are replaced by primary key, which
+makes fetching the same order or return again harmless.
 
 Definitions:
 
-* date: the day the order (or return request) was created, in WIB.
+* day: the day the order (or return request) was created, in WIB.
 * created: every order, including unpaid ones.
 * paid: orders that were paid, including ones cancelled or returned afterwards.
-* gmv: ``model_discounted_price * model_quantity_purchased`` over the order's items, in whole
-  rupiah: the product subtotal after seller discount, before shipping and platform vouchers.
+* gmv: product subtotal after seller discount, before shipping and platform vouchers, in whole rupiah.
+* returns: return requests without the ones the buyer cancelled (kept in the file, left out by the queries).
 """
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Awaitable, Callable
+import contextlib
+import os
+import sqlite3
+import stat
+from datetime import date
+from pathlib import Path
 
-ORDER_LIST_API = "v2.order.get_order_list"
-ORDER_DETAIL_API = "v2.order.get_order_detail"
-RETURN_LIST_API = "v2.returns.get_return_list"
-ITEM_LIST_API = "v2.product.get_item_list"
-ITEM_BASE_INFO_API = "v2.product.get_item_base_info"
-MODEL_LIST_API = "v2.product.get_model_list"
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
+    shop_id TEXT NOT NULL, order_sn TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL,
+    paid INTEGER NOT NULL, gmv INTEGER NOT NULL, items INTEGER NOT NULL, cancel_reason TEXT NOT NULL,
+    update_time INTEGER NOT NULL,
+    PRIMARY KEY (shop_id, order_sn)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS orders_day ON orders (shop_id, day);
+CREATE TABLE IF NOT EXISTS order_items (
+    shop_id TEXT NOT NULL, order_sn TEXT NOT NULL, sku TEXT NOT NULL, product TEXT NOT NULL,
+    qty INTEGER NOT NULL, gmv INTEGER NOT NULL,
+    PRIMARY KEY (shop_id, order_sn, sku)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS returns (
+    shop_id TEXT NOT NULL, return_sn TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL,
+    refund_amount INTEGER NOT NULL, reason TEXT NOT NULL, update_time INTEGER NOT NULL,
+    PRIMARY KEY (shop_id, return_sn)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS return_items (
+    shop_id TEXT NOT NULL, return_sn TEXT NOT NULL, sku TEXT NOT NULL, product TEXT NOT NULL, qty INTEGER NOT NULL,
+    PRIMARY KEY (shop_id, return_sn, sku)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS products (
+    shop_id TEXT NOT NULL, item_id TEXT NOT NULL, model_id TEXT NOT NULL, sku TEXT NOT NULL, name TEXT NOT NULL,
+    variant TEXT NOT NULL, price REAL NOT NULL, stock INTEGER NOT NULL, status TEXT NOT NULL,
+    PRIMARY KEY (shop_id, item_id, model_id)) WITHOUT ROWID;
+-- *_backfill: creation time the first 90-day load continues from (NULL once it is done).
+-- *_cursor: update time up to which changes have been fetched.
+CREATE TABLE IF NOT EXISTS sync_state (
+    shop_id TEXT PRIMARY KEY, orders_backfill INTEGER, orders_cursor INTEGER, returns_backfill INTEGER,
+    returns_cursor INTEGER, products_synced_at INTEGER, synced_at INTEGER, error TEXT) WITHOUT ROWID;
+"""
 
-WIB = timezone(timedelta(hours=7))
-MAX_RANGE_DAYS = 92
-WINDOW_DAYS = 15      # longest create-time range get_order_list and get_return_list accept
-PAGE_SIZE = 100
-DETAIL_BATCH = 50     # most order_sn per get_order_detail and item_id per get_item_base_info
-ORDER_COUNTS = ("orders_created", "gmv_created", "orders_paid", "gmv_paid", "orders_cancelled", "gmv_cancelled",
-                "orders_completed", "gmv_completed", "items_sold")
-# Everything a seller can still see in the product list; deleted items are left out.
-ITEM_STATUSES = ["NORMAL", "UNLIST", "BANNED", "REVIEWING"]
 
-Execute = Callable[[str, dict[str, Any]], Awaitable[Any]]
-
-
-class ReportError(Exception):
-    """Invalid range, or an error answered by Shopee. The message is safe to show."""
-
-
-def parse_range(start: str | None, end: str | None) -> tuple[date, date]:
+def parse_range(start: str | None, end: str | None) -> tuple[str, str]:
     try:
         d_from = date.fromisoformat(start or "")
         d_to = date.fromisoformat(end or "")
     except ValueError:
-        raise ReportError("from and to must be dates in YYYY-MM-DD format.") from None
+        raise ValueError("from and to must be dates in YYYY-MM-DD format.") from None
     if d_to < d_from:
-        raise ReportError("to must be on or after from.")
-    if (d_to - d_from).days + 1 > MAX_RANGE_DAYS:
-        raise ReportError(f"The range may cover at most {MAX_RANGE_DAYS} days.")
-    return d_from, d_to
+        raise ValueError("to must be on or after from.")
+    return d_from.isoformat(), d_to.isoformat()
 
 
-def windows(d_from: date, d_to: date) -> list[tuple[int, int]]:
-    """Inclusive ``(time_from, time_to)`` pairs of at most 15 days covering the WIB days d_from..d_to."""
-    start = int(datetime.combine(d_from, time.min, WIB).timestamp())
-    end = int(datetime.combine(d_to + timedelta(days=1), time.min, WIB).timestamp())
-    step = WINDOW_DAYS * 86400
-    return [(time_from, min(time_from + step, end) - 1) for time_from in range(start, end, step)]
+class StoreDB:
+    """Every call opens its own connection, so the poller and the server can share the file (WAL)."""
 
+    def __init__(self, path: Path | str):
+        raw = os.fspath(path)
+        if not os.path.isabs(raw) or os.path.normpath(raw) != raw:
+            raise ValueError("--store-file must be an absolute, normalized path")
+        self.path = Path(raw)
+        try:
+            os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            info = os.lstat(self.path)
+        except OSError:
+            raise ValueError("store_file_invalid: unable to open or create the file") from None
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("store_file_invalid: must be an owner-owned regular file with permissions 0600")
+        with self._connect() as db:
+            # WAL lets the server read while the poller writes; the -wal/-shm files inherit the 0600 mode.
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(_SCHEMA)
 
-def _day(timestamp: int) -> str:
-    return datetime.fromtimestamp(timestamp, WIB).date().isoformat()
+    @contextlib.contextmanager
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=NORMAL")
+            yield db
+        finally:
+            db.close()
 
+    @contextlib.contextmanager
+    def _tx(self):
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            db.execute("COMMIT")
 
-async def _call(execute: Execute, api_name: str, request: dict) -> dict:
-    payload = await execute(api_name, request)
-    if payload.get("error"):
-        raise ReportError(f"{api_name}: {payload['error']}: {payload.get('message', '')}")
-    return payload["response"]
+    def _rows(self, sql: str, *params) -> list[dict]:
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(sql, params)]
 
+    # --------------------------------------------------------------- writes (poller)
 
-def _sorted(buckets: dict) -> list[dict]:
-    return [buckets[key] for key in sorted(buckets)]
+    def save_orders(self, shop_id: str, orders: list[dict]) -> None:
+        with self._tx() as db:
+            for order in orders:
+                db.execute("INSERT OR REPLACE INTO orders VALUES (:shop_id, :order_sn, :day, :status, :paid, :gmv, "
+                           ":items, :cancel_reason, :update_time)", {**order, "shop_id": shop_id})
+                db.execute("DELETE FROM order_items WHERE shop_id = ? AND order_sn = ?", (shop_id, order["order_sn"]))
+                db.executemany("INSERT INTO order_items VALUES (:shop_id, :order_sn, :sku, :product, :qty, :gmv)",
+                               [{**line, "shop_id": shop_id, "order_sn": order["order_sn"]} for line in order["lines"]])
 
+    def save_returns(self, shop_id: str, returns: list[dict]) -> None:
+        with self._tx() as db:
+            for entry in returns:
+                db.execute("INSERT OR REPLACE INTO returns VALUES (:shop_id, :return_sn, :day, :status, "
+                           ":refund_amount, :reason, :update_time)", {**entry, "shop_id": shop_id})
+                db.execute("DELETE FROM return_items WHERE shop_id = ? AND return_sn = ?", (shop_id, entry["return_sn"]))
+                db.executemany("INSERT INTO return_items VALUES (:shop_id, :return_sn, :sku, :product, :qty)",
+                               [{**line, "shop_id": shop_id, "return_sn": entry["return_sn"]}
+                                for line in entry["lines"]])
 
-# ---------------------------------------------------------------------- orders
+    def replace_products(self, shop_id: str, rows: list[dict], synced_at: int) -> None:
+        with self._tx() as db:
+            db.execute("DELETE FROM products WHERE shop_id = ?", (shop_id,))
+            db.executemany("INSERT INTO products VALUES (:shop_id, :item_id, :model_id, :sku, :name, :variant, :price, "
+                           ":stock, :status)", [{**row, "shop_id": shop_id} for row in rows])
+            db.execute("UPDATE sync_state SET products_synced_at = ? WHERE shop_id = ?", (synced_at, shop_id))
 
-async def orders_daily(execute: Execute, shop: dict, d_from: date, d_to: date) -> dict:
-    rows: dict = {}
-    skus: dict = {}
-    reasons: dict = {}
-    for time_from, time_to in windows(d_from, d_to):
-        cursor = ""
-        while True:
-            request = {"time_range_field": "create_time", "time_from": time_from, "time_to": time_to,
-                       "page_size": PAGE_SIZE}
-            if cursor:
-                request["cursor"] = cursor
-            page = await _call(execute, ORDER_LIST_API, request)
-            order_sns = [order["order_sn"] for order in page.get("order_list", [])]
-            for index in range(0, len(order_sns), DETAIL_BATCH):
-                detail = await _call(execute, ORDER_DETAIL_API, {
-                    "order_sn_list": ",".join(order_sns[index:index + DETAIL_BATCH]),
-                    "response_optional_fields": "item_list,pay_time,cancel_reason"})
-                for order in detail["order_list"]:
-                    _add_order(shop, order, rows, skus, reasons)
-            if not page.get("more"):
-                break
-            cursor = page["next_cursor"]
-    return {"rows": _sorted(rows), "skus": _sorted(skus), "cancel_reasons": _sorted(reasons)}
+    def state(self, shop_id: str) -> dict:
+        with self._tx() as db:
+            db.execute("INSERT OR IGNORE INTO sync_state (shop_id) VALUES (?)", (shop_id,))
+            return dict(db.execute("SELECT * FROM sync_state WHERE shop_id = ?", (shop_id,)).fetchone())
 
+    def set_state(self, shop_id: str, **values) -> None:
+        """``values``: sync_state columns, named by the poller's own code (never by input)."""
+        with self._tx() as db:
+            db.execute(f"UPDATE sync_state SET {', '.join(f'{column} = ?' for column in values)} WHERE shop_id = ?",
+                       (*values.values(), shop_id))
 
-def _add_order(shop: dict, order: dict, rows: dict, skus: dict, reasons: dict) -> None:
-    day = _day(order["create_time"])
-    status = order["order_status"]
-    # A COD order is confirmed without a payment, so pay_time alone would leave it out.
-    paid = bool(order.get("pay_time")) or status not in ("UNPAID", "CANCELLED")
-    lines = [(item, round(item["model_discounted_price"] * item["model_quantity_purchased"]))
-             for item in order["item_list"]]
-    gmv = sum(amount for _, amount in lines)
+    # -------------------------------------------------------------- reports (server)
 
-    row = rows.setdefault(day, {**shop, "date": day, "channel": "", **dict.fromkeys(ORDER_COUNTS, 0)})
-    row["orders_created"] += 1
-    row["gmv_created"] += gmv
-    if status == "CANCELLED":
-        row["orders_cancelled"] += 1
-        row["gmv_cancelled"] += gmv
-        reason = order.get("cancel_reason") or ""
-        bucket = reasons.setdefault((day, reason), {**shop, "date": day, "reason": reason, "orders": 0})
-        bucket["orders"] += 1
-    if status == "COMPLETED":
-        row["orders_completed"] += 1
-        row["gmv_completed"] += gmv
-    if not paid:
-        return
-    row["orders_paid"] += 1
-    row["gmv_paid"] += gmv
-    for item, amount in lines:
-        quantity = item["model_quantity_purchased"]
-        row["items_sold"] += quantity
-        # Same rule as Shopee's own reports: the variant SKU, or the parent SKU when the product has no variants.
-        sku = item.get("model_sku") or item.get("item_sku") or ""
-        bucket = skus.setdefault((day, sku), {**shop, "date": day, "sku": sku, "product": item["item_name"],
-                                              "qty": 0, "gmv": 0})
-        bucket["qty"] += quantity
-        bucket["gmv"] += amount
+    def orders_daily(self, d_from: str, d_to: str) -> list[dict]:
+        return self._rows("""
+            SELECT shop_id, day AS date, '' AS channel,
+                   COUNT(*) AS orders_created, SUM(gmv) AS gmv_created,
+                   SUM(paid) AS orders_paid, SUM(gmv * paid) AS gmv_paid,
+                   SUM(status = 'CANCELLED') AS orders_cancelled, SUM(gmv * (status = 'CANCELLED')) AS gmv_cancelled,
+                   SUM(status = 'COMPLETED') AS orders_completed, SUM(gmv * (status = 'COMPLETED')) AS gmv_completed,
+                   SUM(items * paid) AS items_sold
+            FROM orders WHERE day BETWEEN ? AND ? GROUP BY shop_id, day ORDER BY shop_id, day""", d_from, d_to)
 
+    def returns_daily(self, d_from: str, d_to: str) -> list[dict]:
+        return self._rows("""
+            SELECT shop_id, day AS date, COUNT(*) AS returns, SUM(refund_amount) AS refund_amount
+            FROM returns WHERE status != 'CANCELLED' AND day BETWEEN ? AND ?
+            GROUP BY shop_id, day ORDER BY shop_id, day""", d_from, d_to)
 
-# --------------------------------------------------------------------- returns
+    def reasons(self, d_from: str, d_to: str) -> list[dict]:
+        return self._rows("""
+            SELECT shop_id, 'cancel' AS kind, cancel_reason AS reason, COUNT(*) AS count
+            FROM orders WHERE status = 'CANCELLED' AND day BETWEEN ? AND ? GROUP BY shop_id, cancel_reason
+            UNION ALL
+            SELECT shop_id, 'return', reason, COUNT(*)
+            FROM returns WHERE status != 'CANCELLED' AND day BETWEEN ? AND ? GROUP BY shop_id, reason
+            ORDER BY shop_id, kind, reason""", d_from, d_to, d_from, d_to)
 
-async def returns(execute: Execute, shop: dict, d_from: date, d_to: date) -> dict:
-    rows: dict = {}
-    skus: dict = {}
-    reasons: dict = {}
-    # Shopee does not say whether page_no counts from 0 or 1; a first page answered twice must not count twice.
-    seen: set[str] = set()
-    for time_from, time_to in windows(d_from, d_to):
-        page_no = 0
-        while True:
-            page = await _call(execute, RETURN_LIST_API, {
-                "page_no": str(page_no), "page_size": str(PAGE_SIZE),
-                "create_time_from": time_from, "create_time_to": time_to})
-            for entry in page.get("return", []):
-                # A request the buyer withdrew is not a return.
-                if entry["return_sn"] in seen or entry["status"] == "CANCELLED":
-                    continue
-                seen.add(entry["return_sn"])
-                day = _day(entry["create_time"])
-                row = rows.setdefault(day, {**shop, "date": day, "returns": 0, "refund_amount": 0})
-                row["returns"] += 1
-                row["refund_amount"] += round(entry["refund_amount"])
-                reason = entry.get("reason") or ""
-                bucket = reasons.setdefault((day, reason), {**shop, "date": day, "reason": reason, "returns": 0})
-                bucket["returns"] += 1
-                for item in entry["item"]:
-                    sku = item.get("variation_sku") or item.get("item_sku") or ""
-                    bucket = skus.setdefault((day, sku), {**shop, "date": day, "sku": sku, "product": item["name"],
-                                                          "qty": 0})
-                    bucket["qty"] += item["amount"]
-            if not page.get("more"):
-                break
-            page_no += 1
-    return {"rows": _sorted(rows), "skus": _sorted(skus), "reasons": _sorted(reasons)}
+    def sku_sales(self, d_from: str, d_to: str) -> list[dict]:
+        return self._rows("""
+            SELECT shop_id, sku, MAX(product) AS product, SUM(qty) AS qty, SUM(gmv) AS gmv, SUM(returned) AS returned
+            FROM (SELECT i.shop_id, i.sku, i.product, i.qty, i.gmv, 0 AS returned
+                  FROM order_items i JOIN orders o USING (shop_id, order_sn)
+                  WHERE o.paid = 1 AND o.day BETWEEN ? AND ?
+                  UNION ALL
+                  SELECT i.shop_id, i.sku, i.product, 0, 0, i.qty
+                  FROM return_items i JOIN returns r USING (shop_id, return_sn)
+                  WHERE r.status != 'CANCELLED' AND r.day BETWEEN ? AND ?)
+            GROUP BY shop_id, sku ORDER BY shop_id, sku""", d_from, d_to, d_from, d_to)
 
+    def products(self, shop_id: str) -> dict:
+        rows = self._rows("SELECT item_id, model_id, sku, name, variant, price, stock, status FROM products "
+                          "WHERE shop_id = ? ORDER BY name, item_id, model_id", shop_id)
+        state = self._rows("SELECT products_synced_at FROM sync_state WHERE shop_id = ?", shop_id)
+        return {"rows": rows, "synced_at": state[0]["products_synced_at"] if state else None}
 
-# -------------------------------------------------------------------- products
-
-async def products(execute: Execute, shop: dict) -> dict:
-    rows = []
-    offset = 0
-    while True:
-        page = await _call(execute, ITEM_LIST_API, {"offset": offset, "page_size": PAGE_SIZE,
-                                                    "item_status": ITEM_STATUSES})
-        # Shopee leaves "item" out entirely when nothing matches.
-        item_ids = [str(item["item_id"]) for item in page.get("item", [])]
-        for index in range(0, len(item_ids), DETAIL_BATCH):
-            info = await _call(execute, ITEM_BASE_INFO_API, {"item_id_list": item_ids[index:index + DETAIL_BATCH]})
-            for item in info["item_list"]:
-                if not item["has_model"]:
-                    rows.append(_listing(shop, item, item, model_id="", sku=item.get("item_sku") or "", variant=""))
-                    continue
-                models = await _call(execute, MODEL_LIST_API, {"item_id": str(item["item_id"])})
-                for model in models["model"]:
-                    variant = ", ".join(tier["option_list"][option]["option"]
-                                        for tier, option in zip(models["tier_variation"], model["tier_index"]))
-                    rows.append(_listing(shop, item, model, model_id=str(model["model_id"]),
-                                         sku=model.get("model_sku") or item.get("item_sku") or "", variant=variant))
-        if not page.get("has_next_page"):
-            break
-        offset = page["next_offset"]
-    return {"rows": rows}
-
-
-def _listing(shop: dict, item: dict, priced: dict, *, model_id: str, sku: str, variant: str) -> dict:
-    """One row; ``priced`` is the model, or the item itself when it has no variants."""
-    return {**shop, "item_id": str(item["item_id"]), "model_id": model_id, "sku": sku, "name": item["item_name"],
-            "variant": variant, "price": priced["price_info"][0]["current_price"],
-            "stock": priced["stock_info_v2"]["summary_info"]["total_available_stock"],
-            "status": item["item_status"]}
+    def sync_status(self) -> dict[str, dict]:
+        """``shop_id -> {synced_at, error, oldest_date}`` of every shop the poller has seen."""
+        rows = self._rows("SELECT shop_id, synced_at, error, (SELECT MIN(day) FROM orders o "
+                          "WHERE o.shop_id = s.shop_id) AS oldest_date FROM sync_state s")
+        return {row.pop("shop_id"): row for row in rows}

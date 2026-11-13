@@ -1,0 +1,24 @@
+# Poller for the dashboard reports: one run copies what changed on Shopee into the store file.
+# Started by shopee-mcp-sync.timer. Type=oneshot: while a run is active (the first one loads
+# 90 days and can take a while) a new timer tick does not start a second one.
+# Same user, paths and sandboxing as shopee-mcp.service; it needs no EnvironmentFile because
+# the shop credential files carry everything a Shopee call needs.
+[Unit]
+Description=Shopee Seller MCP: sync orders, returns and listings into the store file
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=shopee-mcp
+Group=shopee-mcp
+WorkingDirectory=/var/lib/shopee-mcp
+UMask=0077
+ExecStart=/opt/shopee-mcp/venv/bin/shopee-mcp-http sync --shops-file /etc/shopee-mcp/shops.json --store-file /var/lib/shopee-mcp/store/store.db --artifact-dir /var/lib/shopee-mcp/artifacts
+# A hung run is stopped; the next one continues from the saved position.
+TimeoutStartSec=2h
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/shopee-mcp /etc/shopee-mcp
+MemoryMax=300M

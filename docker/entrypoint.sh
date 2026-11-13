@@ -71,6 +71,7 @@ set -- serve \
     --public-url "$PUBLIC_URL" \
     --shops-file "$SHOPS_FILE" \
     --auth-file "$AUTH_FILE" \
+    --store-file "$DATA_DIR/store.db" \
     --data-dir "$DATA_DIR" \
     --log-level "${SHOPEE_MCP_LOG_LEVEL:-info}" \
     "$@"

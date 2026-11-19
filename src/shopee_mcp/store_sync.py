@@ -1,4 +1,4 @@
-"""Poller behind ``shopee-mcp-http sync``: copies orders, returns and listings of the live shops into the store file.
+"""Poller behind ``shopee-mcp-http sync``: copies orders, returns, listings and ads of the live shops into the store file.
 
 Per shop:
 
@@ -6,6 +6,9 @@ Per shop:
   after every window, so a run that stops half-way continues there. Later runs ask for everything whose
   update time is after the saved cursor (minus an overlap), which also brings in late status changes.
 * listings: replaced as a whole, at most every six hours.
+* ads: daily CPC ads performance, at most every six hours. The first run loads 90 days, later runs the
+  last 7 days up to yesterday, because Shopee keeps correcting recent days. A failure here does not stop
+  the orders of the shop, and the other way round.
 
 The module never talks to the network itself: ``execute`` is an async callback
 ``(api_name, request) -> raw Shopee payload`` already bound to one shop.
@@ -14,9 +17,11 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
+from .ads_summary import summarize_ads
 from .credentials import CredentialError
 from .store_reports import StoreDB
 from .transport import TransportError
@@ -39,6 +44,9 @@ PAGE_SIZE = 100
 DETAIL_BATCH = 50     # most order_sn per get_order_detail and item_id per get_item_base_info
 # Everything a seller can still see in the product list; deleted items are left out.
 ITEM_STATUSES = ["NORMAL", "UNLIST", "BANNED", "REVIEWING"]
+ADS_EVERY = 6 * 3600
+ADS_BACKFILL_DAYS = 90
+ADS_REFRESH_DAYS = 7
 
 Execute = Callable[[str, dict[str, Any]], Awaitable[Any]]
 # (time field, time_from, time_to): fetch one window and save it.
@@ -185,6 +193,35 @@ def _listing(item: dict, priced: dict, *, model_id: str, sku: str, variant: str)
             "status": item["item_status"]}
 
 
+# ------------------------------------------------------------------------- ads
+
+def _ads_row(row: dict) -> dict:
+    metrics = row["metrics"]
+
+    def money(name):
+        return round(Decimal(metrics[name])) if name in metrics else None
+    return {"day": datetime.strptime(row["date"], "%d-%m-%Y").date().isoformat(),
+            "expense": money("expense"), "impressions": metrics.get("impression"), "clicks": metrics.get("clicks"),
+            "orders": metrics.get("broad_order"), "gmv": money("broad_gmv"),
+            "direct_orders": metrics.get("direct_order"), "direct_gmv": money("direct_gmv")}
+
+
+async def sync_ads(execute: Execute, db: StoreDB, shop_id: str, now: int) -> None:
+    last = db.ads_state(shop_id)["synced_at"]
+    if last is not None and now - last < ADS_EVERY:
+        return
+    yesterday = datetime.fromtimestamp(now, WIB).date() - timedelta(days=1)
+    start = yesterday - timedelta(days=(ADS_BACKFILL_DAYS if last is None else ADS_REFRESH_DAYS) - 1)
+    summary = await summarize_ads(execute, start.strftime("%d-%m-%Y"), yesterday.strftime("%d-%m-%Y"),
+                                  include_balance=False, include_raw=False)
+    db.save_ads(shop_id, [_ads_row(row) for row in summary["rows"]])
+    # A day without any row is a day without ads. Only days whose call or rows failed are retried next run.
+    if summary["failed_dates"]:
+        issue = next(issue for issue in summary["issues"] if issue["kind"] != "missing_dates")
+        raise SyncError(f"ads: {issue['detail']}")
+    db.set_ads_state(shop_id, synced_at=now, error=None)
+
+
 # ------------------------------------------------------------------------ run
 
 async def sync_shop(execute: Execute, db: StoreDB, shop_id: str, now: int) -> None:
@@ -211,6 +248,12 @@ async def sync_all(service, registry, db: StoreDB, clock: Callable[[], float] = 
 
         async def execute(api_name, request, alias=alias):
             return await service._execute_read(alias, api_name, request)
+        try:
+            await sync_ads(execute, db, shop_id, int(clock()))
+        except Exception as error:
+            text = str(error) if isinstance(error, SyncError) else f"request_failed: {type(error).__name__}"
+            db.set_ads_state(shop_id, synced_at=db.ads_state(shop_id)["synced_at"], error=text)
+            logger.warning("ads sync failed for shop %s: %s", alias, text)
         try:
             await sync_shop(execute, db, shop_id, int(clock()))
         except (SyncError, TransportError, CredentialError) as error:

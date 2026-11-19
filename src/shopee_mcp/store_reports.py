@@ -11,6 +11,8 @@ Definitions:
 * paid: orders that were paid, including ones cancelled or returned afterwards.
 * gmv: product subtotal after seller discount, before shipping and platform vouchers, in whole rupiah.
 * returns: return requests without the ones the buyer cancelled (kept in the file, left out by the queries).
+* ads: all CPC ads of the shop per day as Shopee reports them (GMV Max is not included). orders and gmv use
+  Shopee's broad attribution, direct_orders and direct_gmv the direct one. A metric Shopee left out is NULL.
 """
 from __future__ import annotations
 
@@ -48,6 +50,12 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE TABLE IF NOT EXISTS sync_state (
     shop_id TEXT PRIMARY KEY, orders_backfill INTEGER, orders_cursor INTEGER, returns_backfill INTEGER,
     returns_cursor INTEGER, products_synced_at INTEGER, synced_at INTEGER, error TEXT) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ads_daily (
+    shop_id TEXT NOT NULL, day TEXT NOT NULL, expense INTEGER, impressions INTEGER, clicks INTEGER,
+    orders INTEGER, gmv INTEGER, direct_orders INTEGER, direct_gmv INTEGER,
+    PRIMARY KEY (shop_id, day)) WITHOUT ROWID;
+-- The ads poll runs on its own schedule and fails on its own, apart from orders and returns.
+CREATE TABLE IF NOT EXISTS ads_state (shop_id TEXT PRIMARY KEY, synced_at INTEGER, error TEXT) WITHOUT ROWID;
 """
 
 
@@ -135,6 +143,19 @@ class StoreDB:
                            ":stock, :status)", [{**row, "shop_id": shop_id} for row in rows])
             db.execute("UPDATE sync_state SET products_synced_at = ? WHERE shop_id = ?", (synced_at, shop_id))
 
+    def save_ads(self, shop_id: str, rows: list[dict]) -> None:
+        with self._tx() as db:
+            db.executemany("INSERT OR REPLACE INTO ads_daily VALUES (:shop_id, :day, :expense, :impressions, :clicks, "
+                           ":orders, :gmv, :direct_orders, :direct_gmv)", [{**row, "shop_id": shop_id} for row in rows])
+
+    def ads_state(self, shop_id: str) -> dict:
+        rows = self._rows("SELECT synced_at, error FROM ads_state WHERE shop_id = ?", shop_id)
+        return rows[0] if rows else {"synced_at": None, "error": None}
+
+    def set_ads_state(self, shop_id: str, *, synced_at: int | None, error: str | None) -> None:
+        with self._tx() as db:
+            db.execute("INSERT OR REPLACE INTO ads_state VALUES (?, ?, ?)", (shop_id, synced_at, error))
+
     def state(self, shop_id: str) -> dict:
         with self._tx() as db:
             db.execute("INSERT OR IGNORE INTO sync_state (shop_id) VALUES (?)", (shop_id,))
@@ -184,6 +205,11 @@ class StoreDB:
                   FROM return_items i JOIN returns r USING (shop_id, return_sn)
                   WHERE r.status != 'CANCELLED' AND r.day BETWEEN ? AND ?)
             GROUP BY shop_id, sku ORDER BY shop_id, sku""", d_from, d_to, d_from, d_to)
+
+    def ads_daily(self, d_from: str, d_to: str) -> list[dict]:
+        return self._rows("""
+            SELECT shop_id, day AS date, expense, impressions, clicks, orders, gmv, direct_orders, direct_gmv
+            FROM ads_daily WHERE day BETWEEN ? AND ? ORDER BY shop_id, day""", d_from, d_to)
 
     def products(self, shop_id: str) -> dict:
         rows = self._rows("SELECT item_id, model_id, sku, name, variant, price, stock, status FROM products "

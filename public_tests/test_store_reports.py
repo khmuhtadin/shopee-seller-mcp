@@ -6,7 +6,7 @@ must answer from the file alone.
 """
 from test_admin_shops import base, clock  # noqa: F401
 from test_dashboard_api import AUTH
-from test_store_sync import MUG, NOW, PRODUCT_ROWS, SHIRT, SHOPS, Shopee, line, order, returned, running, wib
+from test_store_sync import MUG, NOW, ads_row, PRODUCT_ROWS, SHIRT, SHOPS, Shopee, line, order, returned, running, wib
 
 ORDERS = "/api/dashboard/orders-daily"
 RETURNS = "/api/dashboard/returns-daily"
@@ -14,7 +14,8 @@ REASONS = "/api/dashboard/reasons"
 SKUS = "/api/dashboard/sku-sales"
 PRODUCTS = "/api/dashboard/products"
 STATUS = "/api/dashboard/sync-status"
-RANGED = (ORDERS, RETURNS, REASONS, SKUS)
+ADS = "/api/dashboard/ads-daily"
+RANGED = (ORDERS, RETURNS, REASONS, SKUS, ADS)
 RANGE = {"from": "2026-10-01", "to": "2026-10-02"}
 
 
@@ -35,6 +36,7 @@ def filled():
                      status="CANCELLED"),
         ]
         shopee.items[shop_id] = [MUG, SHIRT]
+        shopee.ads[shop_id] = [ads_row("01-10-2026", 10000, 80000)]
     return shopee
 
 
@@ -77,6 +79,9 @@ async def test_reports_are_answered_from_the_store(base, clock):
         assert (await app.client.get(STATUS, headers=AUTH)).json() == {"shops": [
             {"shop_id": shop_id, "shop_name": name, "synced_at": NOW, "error": None, "oldest_date": "2026-10-01"}
             for shop_id, name in both]}
+        assert (await app.client.get(ADS, params=RANGE, headers=AUTH)).json() == {"rows": [
+            {"shop_id": shop_id, "shop_name": name, "date": "2026-10-01", "expense": 10000, "impressions": 1000,
+             "clicks": 50, "orders": 2, "gmv": 80000, "direct_orders": 1, "direct_gmv": 40000} for shop_id, name in both]}
         assert shopee.requests == []                            # no report calls Shopee
 
 

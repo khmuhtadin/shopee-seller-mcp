@@ -83,6 +83,7 @@ class Shopee:
         self.orders = {}    # shop_id -> list of orders as get_order_detail returns them
         self.returns = {}   # shop_id -> list of returns as get_return_list returns them
         self.items = {}     # shop_id -> list of items (see MUG and SHIRT)
+        self.ads = {}       # shop_id -> list of daily CPC ads rows as get_all_cpc_ads_daily_performance returns them
         self.requests = []  # (shop_id, api, params)
         self.fail = lambda shop_id, api, params: None
 
@@ -134,6 +135,11 @@ class Shopee:
         wanted = params["item_id_list"].split(",")
         return {"item_list": [{key: value for key, value in item.items() if key not in ("tier_variation", "model")}
                               for item in self.items[shop_id] if str(item["item_id"]) in wanted]}
+
+    def get_all_cpc_ads_daily_performance(self, shop_id, params):
+        start, end = (datetime.strptime(params[key], "%d-%m-%Y") for key in ("start_date", "end_date"))
+        assert start < end
+        return [row for row in self.ads.get(shop_id, []) if start <= datetime.strptime(row["date"], "%d-%m-%Y") <= end]
 
     def get_model_list(self, shop_id, params):
         item = next(item for item in self.items[shop_id] if str(item["item_id"]) == params["item_id"])
@@ -464,3 +470,69 @@ def test_sync_command_arguments():
     serve = parser().parse_args(["serve", "--shops-file", "/data/shops.json", "--auth-file", "/data/auth.db",
                                  "--public-url", PUBLIC])
     assert serve.store_file is None
+
+
+# ------------------------------------------------------------------------- ads
+
+def ads_row(day, expense, gmv, **extra):
+    return {"date": day, "impression": 1000, "clicks": 50, "expense": expense, "direct_order": 1, "direct_item_sold": 1,
+            "direct_gmv": gmv / 2, "broad_order": 2, "broad_item_sold": 2, "broad_gmv": gmv, "ctr": 0.05, **extra}
+
+
+async def test_ads_load_90_days_then_the_last_7_days_every_six_hours(base, clock):
+    shopee = Shopee()
+    shopee.ads["111"] = [ads_row("18-10-2026", 10000.4, 80000), ads_row("19-10-2026", 20000, 100000.0)]
+    async with running(base, clock, shopee) as app:
+        assert await app.sync(NOW) == 0
+        sent = [(params["start_date"], params["end_date"]) for params in shopee.sent("get_all_cpc_ads_daily_performance")]
+        assert sent[0][0] == "22-07-2026" and sent[-1][1] == "19-10-2026"          # 90 days up to yesterday
+        assert app.db.ads_daily(*RANGE) == [
+            {"shop_id": "111", "date": "2026-10-18", "expense": 10000, "impressions": 1000, "clicks": 50,
+             "orders": 2, "gmv": 80000, "direct_orders": 1, "direct_gmv": 40000},
+            {"shop_id": "111", "date": "2026-10-19", "expense": 20000, "impressions": 1000, "clicks": 50,
+             "orders": 2, "gmv": 100000, "direct_orders": 1, "direct_gmv": 50000}]
+
+        shopee.requests.clear()
+        await app.sync(NOW + 6 * 3600 - 1)
+        assert shopee.sent("get_all_cpc_ads_daily_performance") == []
+
+        shopee.ads["111"][1] = ads_row("19-10-2026", 25000, 100000)                  # Shopee corrected the day
+        await app.sync(NOW + 6 * 3600)
+        (params,) = shopee.sent("get_all_cpc_ads_daily_performance")
+        assert (params["start_date"], params["end_date"]) == ("13-10-2026", "19-10-2026")
+        assert app.db.ads_daily("2026-10-19", "2026-10-19")[0]["expense"] == 25000
+
+
+async def test_a_metric_shopee_leaves_out_stays_null(base, clock):
+    shopee = Shopee()
+    row = ads_row("19-10-2026", 20000, 100000)
+    del row["broad_gmv"]
+    shopee.ads["111"] = [row]
+    async with running(base, clock, shopee) as app:
+        await app.sync(NOW)
+        assert app.db.ads_daily(*RANGE)[0]["gmv"] is None
+
+
+async def test_ads_and_orders_fail_apart(base, clock):
+    shopee = Shopee()
+    shopee.orders["111"] = [order("A", wib(1), "COMPLETED", KAOS, pay_time=wib(1))]
+    shopee.fail = lambda shop_id, api, params: (
+        {"error": "error_permission", "message": "no ads permission", "request_id": "r"}
+        if api == "get_all_cpc_ads_daily_performance" else None)
+    async with running(base, clock, shopee) as app:
+        assert await app.sync(NOW) == 0
+        assert app.db.orders_daily(*RANGE)[0]["orders_paid"] == 1
+        assert app.db.ads_state("111")["synced_at"] is None
+        assert "error_permission" in app.db.ads_state("111")["error"]
+
+        # The next run tries the ads again (still the 90 days), and a working run clears the error.
+        shopee.fail = lambda shop_id, api, params: None
+        shopee.requests.clear()
+        await app.sync(NOW + 60)
+        assert shopee.sent("get_all_cpc_ads_daily_performance")[0]["start_date"] == "22-07-2026"
+        assert app.db.ads_state("111") == {"synced_at": NOW + 60, "error": None}
+
+        shopee.fail = lambda shop_id, api, params: (
+            {"error": "error_server", "message": "", "request_id": "r"} if api == "get_order_list" else None)
+        await app.sync(NOW + 6 * 3600 + 60)
+        assert app.db.ads_state("111")["synced_at"] == NOW + 6 * 3600 + 60

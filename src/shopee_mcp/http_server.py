@@ -94,6 +94,7 @@ DASHBOARD_REASONS_PATH = DASHBOARD_API_PREFIX + "/reasons"
 DASHBOARD_SKU_SALES_PATH = DASHBOARD_API_PREFIX + "/sku-sales"
 DASHBOARD_PRODUCTS_PATH = DASHBOARD_API_PREFIX + "/products"
 DASHBOARD_SYNC_STATUS_PATH = DASHBOARD_API_PREFIX + "/sync-status"
+DASHBOARD_ADS_DAILY_PATH = DASHBOARD_API_PREFIX + "/ads-daily"
 DASHBOARD_TOKEN_MIN_LENGTH = 32
 # The dashboard API speaks "live"/"sandbox"; shop files and invites use "production"/"sandbox".
 _DASHBOARD_ENV_NAMES = {"production": "live", "sandbox": "sandbox"}
@@ -107,7 +108,7 @@ _LOGGED_PATHS = frozenset({
     "/mcp", "/mcp/", "/authorize", "/token", "/register", "/revoke", "/callback", "/healthz", ADMIN_PATH,
     DASHBOARD_SHOPS_PATH, DASHBOARD_INVITES_PATH, DASHBOARD_ORDERS_DAILY_PATH, DASHBOARD_RETURNS_DAILY_PATH,
     DASHBOARD_REASONS_PATH, DASHBOARD_SKU_SALES_PATH, DASHBOARD_PRODUCTS_PATH, DASHBOARD_SYNC_STATUS_PATH,
-    "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+    DASHBOARD_ADS_DAILY_PATH, "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
 })
 _SECURITY_HEADERS = {
@@ -357,6 +358,7 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_SKU_SALES_PATH, self.dashboard_sku_sales, methods=["GET"]),
             Route(DASHBOARD_PRODUCTS_PATH, self.dashboard_products, methods=["GET"]),
             Route(DASHBOARD_SYNC_STATUS_PATH, self.dashboard_sync_status, methods=["GET"]),
+            Route(DASHBOARD_ADS_DAILY_PATH, self.dashboard_ads_daily, methods=["GET"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1586,6 +1588,9 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
 
     async def dashboard_sku_sales(self, request: Request) -> Response:
         return await self._dashboard_range_report(request, StoreDB.sku_sales)
+
+    async def dashboard_ads_daily(self, request: Request) -> Response:
+        return await self._dashboard_range_report(request, StoreDB.ads_daily)
 
     async def dashboard_products(self, request: Request) -> Response:
         denied, shops = await self._dashboard_store(request)

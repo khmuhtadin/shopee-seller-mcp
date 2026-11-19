@@ -847,7 +847,10 @@ Nothing is changed in your shop.</p>
 <ul><li>Use a <strong>main account</strong> to approve several shops at once: on the Shopee login page choose
 <em>Switch to Sub Account</em> and sign in with the main account, then select the shops.</li>
 <li>Or sign in with a <strong>shop account</strong> to approve that one shop.</li>
-<li>A sub account cannot approve access.</li></ul>
+<li>A sub account cannot approve access.</li>
+<li>If Shopee shows the Open Platform home page after you sign in, instead of the list of shops, go
+<strong>Back</strong> to this page and press <em>Continue to Shopee</em> again. You are signed in by then, so
+Shopee opens the list of shops.</li></ul>
 <form method="post" action="{html.escape(request.url.path)}" autocomplete="off">
 <input type="hidden" name="csrf_token" value="{html.escape(token)}">
 <p><button type="submit">Continue to Shopee</button></p></form>

@@ -182,6 +182,10 @@ def dashboard_settings_from_env(environ: dict | None = None) -> tuple[str | None
     return token, normalize_dashboard_url(url) if url else None
 
 
+SHOPEE_LOGIN_URLS = {"production": "https://open.shopee.com/login",
+                     "sandbox": "https://open.sandbox.test-stable.shopee.com/"}
+
+
 class Throttle:
     """In-memory sliding-window failure counter: per key plus a global lockout."""
 
@@ -841,19 +845,18 @@ Redirects to: <code>{html.escape(request["redirect_uri"])}</code></p></div>{conf
         notice = f'<p class="err" role="alert">{html.escape(error)}</p>' if error else ""
         env_note = " (sandbox test environment)" if record["env"] == "sandbox" else ""
         token = self._form_token("invite", self._invite_binding(record["id"], cookie))
+        login_url = SHOPEE_LOGIN_URLS[record["env"]]
         body = f"""{notice}<p>You were invited to connect your Shopee shop(s){env_note} to a reporting server.
 You will be sent to Shopee to sign in and approve <strong>read-only</strong> access for this server's app.
 Nothing is changed in your shop.</p>
-<ul><li>Use a <strong>main account</strong> to approve several shops at once: on the Shopee login page choose
-<em>Switch to Sub Account</em> and sign in with the main account, then select the shops.</li>
-<li>Or sign in with a <strong>shop account</strong> to approve that one shop.</li>
-<li>A sub account cannot approve access.</li>
-<li>If Shopee shows the Open Platform home page after you sign in, instead of the list of shops, go
-<strong>Back</strong> to this page and press <em>Continue to Shopee</em> again. You are signed in by then, so
-Shopee opens the list of shops.</li></ul>
+<p><strong>Step 1.</strong> <a href="{login_url}" target="_blank" rel="noreferrer">Sign in to Shopee</a>
+(opens a new tab). Use a <strong>main account</strong> to approve several shops at once (on the login page choose
+<em>Switch to Sub Account</em> and sign in as <code>name:main</code>), or a <strong>shop account</strong> for
+that one shop. A sub account cannot approve access. After signing in Shopee may show the Open Platform home page:
+that is fine, come back to this tab.</p>
 <form method="post" action="{html.escape(request.url.path)}" autocomplete="off">
 <input type="hidden" name="csrf_token" value="{html.escape(token)}">
-<p><button type="submit">Continue to Shopee</button></p></form>
+<p><strong>Step 2.</strong> <button type="submit">Continue to Shopee</button> and select the shops.</p></form>
 <p>After approving you are sent back here. Complete it within 15 minutes, in this browser.</p>"""
         response = _html_page("Connect your Shopee shop", body, status=status)
         self._set_invite_cookie(response, cookie)

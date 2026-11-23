@@ -104,6 +104,7 @@ DASHBOARD_STOCK_PATH = DASHBOARD_API_PREFIX + "/stock"
 DASHBOARD_ITEM_PATH = DASHBOARD_API_PREFIX + "/item"
 DASHBOARD_LIVE_STOCK_PATH = DASHBOARD_API_PREFIX + "/live-stock"
 DASHBOARD_ADS_WRITE_PATH = DASHBOARD_API_PREFIX + "/ads-write"
+DASHBOARD_ADS_BALANCE_PATH = DASHBOARD_API_PREFIX + "/ads-balance"
 # Ads write endpoints the operator dashboard may call, one at a time, after a person approved the change there.
 ADS_WRITE_APIS = frozenset({
     "v2.ads.create_auto_product_ads", "v2.ads.create_manual_product_ads", "v2.ads.create_gms_product_campaign",
@@ -124,6 +125,7 @@ _LOGGED_PATHS = frozenset({
     DASHBOARD_SHOPS_PATH, DASHBOARD_INVITES_PATH, DASHBOARD_ORDERS_DAILY_PATH, DASHBOARD_RETURNS_DAILY_PATH,
     DASHBOARD_REASONS_PATH, DASHBOARD_SKU_SALES_PATH, DASHBOARD_PRODUCTS_PATH, DASHBOARD_SYNC_STATUS_PATH,
     DASHBOARD_ADS_DAILY_PATH, DASHBOARD_STOCK_PATH, DASHBOARD_ITEM_PATH, DASHBOARD_LIVE_STOCK_PATH,
+    DASHBOARD_ADS_BALANCE_PATH,
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
 })
@@ -383,6 +385,7 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_ITEM_PATH, self.dashboard_item, methods=["GET"]),
             Route(DASHBOARD_LIVE_STOCK_PATH, self.dashboard_live_stock, methods=["GET"]),
             Route(DASHBOARD_ADS_WRITE_PATH, self.dashboard_ads_write, methods=["POST"]),
+            Route(DASHBOARD_ADS_BALANCE_PATH, self.dashboard_ads_balance, methods=["GET"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1750,6 +1753,38 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
         if result.get("error"):
             return self._dashboard_json({"error": f"{result.get('error')}: {result.get('message') or ''}".strip()}, 502)
         return self._dashboard_json({"response": result.get("response")})
+
+    async def dashboard_ads_balance(self, request: Request) -> Response:
+        """``{"rows": [{shop_id, shop_name, balance}], "errors": [{shop_id, shop_name, error}]}``: live Ads balance (rupiah) per shop."""
+        from decimal import ROUND_HALF_UP, Decimal
+        from .policy import Policy
+        from .validation import validate_arguments
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        catalog = self.service.catalog
+        endpoint = catalog.get(catalog.name_map["v2.ads.get_total_balance"], Policy("dashboard"))
+        aliases = {str(self.registry.store(alias).snapshot("shop").subject_id): alias for alias in self.registry.aliases}
+        rows, errors = [], []
+
+        async def ask(shop_id, shop_name):
+            try:
+                if shop_id not in aliases:
+                    raise ValueError("shop is not connected")
+                validated, _ = validate_arguments(endpoint, {"request": {}}, aliases[shop_id])
+                result = await self.registry.transport(aliases[shop_id]).execute(endpoint, validated)
+                if result.get("error"):
+                    raise ValueError(f"{result.get('error')}: {result.get('message') or ''}".strip())
+                balance = int(Decimal(str((result.get("response") or {})["total_balance"])).quantize(Decimal(1), ROUND_HALF_UP))
+                rows.append({"shop_id": shop_id, "shop_name": shop_name, "balance": balance})
+            except Exception as error:   # one shop must never fail the whole answer
+                errors.append({"shop_id": shop_id, "shop_name": shop_name, "error": str(error) or type(error).__name__})
+        async with anyio.create_task_group() as group:
+            for shop_id, shop_name in shops.items():
+                group.start_soon(ask, shop_id, shop_name)
+        rows.sort(key=lambda row: row["shop_name"])
+        errors.sort(key=lambda row: row["shop_name"])
+        return self._dashboard_json({"rows": rows, "errors": errors})
 
     async def dashboard_sync_status(self, request: Request) -> Response:
         denied, shops = await self._dashboard_store(request)

@@ -536,3 +536,11 @@ async def test_ads_and_orders_fail_apart(base, clock):
             {"error": "error_server", "message": "", "request_id": "r"} if api == "get_order_list" else None)
         await app.sync(NOW + 6 * 3600 + 60)
         assert app.db.ads_state("111")["synced_at"] == NOW + 6 * 3600 + 60
+
+
+def test_an_item_listed_twice_while_paging_is_kept_once(tmp_path):
+    db = StoreDB(str(tmp_path / "store.db"))
+    row = {"item_id": "1", "model_id": "", "sku": "KAOS", "name": "Kaos", "variant": "", "price": 1000,
+           "stock": 5, "status": "NORMAL"}
+    db.replace_products("111", [row, {**row, "stock": 4}], 100)
+    assert [(r["item_id"], r["stock"]) for r in db.products("111")["rows"]] == [("1", 4)]

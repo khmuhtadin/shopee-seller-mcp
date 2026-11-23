@@ -139,7 +139,9 @@ class StoreDB:
     def replace_products(self, shop_id: str, rows: list[dict], synced_at: int) -> None:
         with self._tx() as db:
             db.execute("DELETE FROM products WHERE shop_id = ?", (shop_id,))
-            db.executemany("INSERT INTO products VALUES (:shop_id, :item_id, :model_id, :sku, :name, :variant, :price, "
+            # OR REPLACE: Shopee's item list pages by offset, so an item that changes while a big shop is being
+            # read can come back on two pages. The last copy wins.
+            db.executemany("INSERT OR REPLACE INTO products VALUES (:shop_id, :item_id, :model_id, :sku, :name, :variant, :price, "
                            ":stock, :status)", [{**row, "shop_id": shop_id} for row in rows])
             db.execute("UPDATE sync_state SET products_synced_at = ? WHERE shop_id = ?", (synced_at, shop_id))
 

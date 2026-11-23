@@ -103,6 +103,13 @@ DASHBOARD_ADS_DAILY_PATH = DASHBOARD_API_PREFIX + "/ads-daily"
 DASHBOARD_STOCK_PATH = DASHBOARD_API_PREFIX + "/stock"
 DASHBOARD_ITEM_PATH = DASHBOARD_API_PREFIX + "/item"
 DASHBOARD_LIVE_STOCK_PATH = DASHBOARD_API_PREFIX + "/live-stock"
+DASHBOARD_ADS_WRITE_PATH = DASHBOARD_API_PREFIX + "/ads-write"
+# Ads write endpoints the operator dashboard may call, one at a time, after a person approved the change there.
+ADS_WRITE_APIS = frozenset({
+    "v2.ads.create_auto_product_ads", "v2.ads.create_manual_product_ads", "v2.ads.create_gms_product_campaign",
+    "v2.ads.edit_auto_product_ads", "v2.ads.edit_manual_product_ads", "v2.ads.edit_manual_product_ad_keywords",
+    "v2.ads.edit_gms_product_campaign", "v2.ads.edit_gms_item_product_campaign",
+})
 DASHBOARD_TOKEN_MIN_LENGTH = 32
 # The dashboard API speaks "live"/"sandbox"; shop files and invites use "production"/"sandbox".
 _DASHBOARD_ENV_NAMES = {"production": "live", "sandbox": "sandbox"}
@@ -375,6 +382,7 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_STOCK_PATH, self.dashboard_stock, methods=["POST"]),
             Route(DASHBOARD_ITEM_PATH, self.dashboard_item, methods=["GET"]),
             Route(DASHBOARD_LIVE_STOCK_PATH, self.dashboard_live_stock, methods=["GET"]),
+            Route(DASHBOARD_ADS_WRITE_PATH, self.dashboard_ads_write, methods=["POST"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1700,6 +1708,48 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
         for row in rows:
             self.store_db.set_stock(shop_id, row["item_id"], row["model_id"], row["stock"])
         return self._dashboard_json({"rows": rows})
+
+    async def dashboard_ads_write(self, request: Request) -> Response:
+        """Runs one Shopee Ads write: ``{shop_id, api, request}`` -> ``{response}`` (Shopee's answer).
+
+        ``api`` must be one of ``ADS_WRITE_APIS``. The MCP tools stay read-only; this route exists for the
+        operator dashboard, which only calls it after its owner approved the change.
+        """
+        from .policy import Policy
+        from .validation import InputError, validate_arguments
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            return self._dashboard_json({"error": "The body must be JSON."}, 400)
+        if not isinstance(body, dict):
+            return self._dashboard_json({"error": "The body must be a JSON object."}, 400)
+        shop_id, api, payload = str(body.get("shop_id", "")), body.get("api"), body.get("request")
+        if api not in ADS_WRITE_APIS:
+            return self._dashboard_json({"error": f"api must be one of: {', '.join(sorted(ADS_WRITE_APIS))}"}, 400)
+        if not isinstance(payload, dict):
+            return self._dashboard_json({"error": "request must be a JSON object."}, 400)
+        alias = next((alias for alias in self.registry.aliases
+                      if str(self.registry.store(alias).snapshot("shop").subject_id) == shop_id), None)
+        if shop_id not in shops or alias is None:
+            return self._dashboard_json({"error": "unknown shop"}, 404)
+        catalog = self.service.catalog
+        endpoint = catalog.get(catalog.name_map[api], Policy("dashboard", allow_writes=frozenset({api})))
+        try:
+            validated, _ = validate_arguments(endpoint, {"request": payload}, alias)
+        except InputError as error:
+            return self._dashboard_json({"error": str(error)}, 400)
+        try:
+            result = await self.registry.transport(alias).execute(endpoint, validated)
+        except TransportError as error:
+            # The write may or may not have reached Shopee.
+            return self._dashboard_json({"error": f"request_failed: {error.kind}; check the ads before retrying"}, 502)
+        logger.info("ads write through the dashboard API for shop %s: %s", alias, api)
+        if result.get("error"):
+            return self._dashboard_json({"error": f"{result.get('error')}: {result.get('message') or ''}".strip()}, 502)
+        return self._dashboard_json({"response": result.get("response")})
 
     async def dashboard_sync_status(self, request: Request) -> Response:
         denied, shops = await self._dashboard_store(request)

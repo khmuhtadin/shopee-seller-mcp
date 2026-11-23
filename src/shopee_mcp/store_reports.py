@@ -143,6 +143,11 @@ class StoreDB:
                            ":stock, :status)", [{**row, "shop_id": shop_id} for row in rows])
             db.execute("UPDATE sync_state SET products_synced_at = ? WHERE shop_id = ?", (synced_at, shop_id))
 
+    def set_stock(self, shop_id: str, item_id: str, model_id: str, stock: int) -> None:
+        with self._tx() as db:
+            db.execute("UPDATE products SET stock = ? WHERE shop_id = ? AND item_id = ? AND model_id = ?",
+                       (stock, shop_id, item_id, model_id))
+
     def save_ads(self, shop_id: str, rows: list[dict]) -> None:
         with self._tx() as db:
             db.executemany("INSERT OR REPLACE INTO ads_daily VALUES (:shop_id, :day, :expense, :impressions, :clicks, "

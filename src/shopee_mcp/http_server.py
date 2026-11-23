@@ -74,6 +74,7 @@ from . import __version__
 from .http_auth import (DEFAULT_SCOPE, LOOPBACK_HOSTS, AuthStore, AuthStoreError, OAuthError, Principal,
                         hash_secret)
 from .store_reports import StoreDB, parse_range
+from .store_stock import UPDATE_STOCK_API, StockInputError, parse_updates, update_stock
 
 logger = logging.getLogger("shopee_mcp.http")
 
@@ -95,6 +96,7 @@ DASHBOARD_SKU_SALES_PATH = DASHBOARD_API_PREFIX + "/sku-sales"
 DASHBOARD_PRODUCTS_PATH = DASHBOARD_API_PREFIX + "/products"
 DASHBOARD_SYNC_STATUS_PATH = DASHBOARD_API_PREFIX + "/sync-status"
 DASHBOARD_ADS_DAILY_PATH = DASHBOARD_API_PREFIX + "/ads-daily"
+DASHBOARD_STOCK_PATH = DASHBOARD_API_PREFIX + "/stock"
 DASHBOARD_TOKEN_MIN_LENGTH = 32
 # The dashboard API speaks "live"/"sandbox"; shop files and invites use "production"/"sandbox".
 _DASHBOARD_ENV_NAMES = {"production": "live", "sandbox": "sandbox"}
@@ -108,7 +110,7 @@ _LOGGED_PATHS = frozenset({
     "/mcp", "/mcp/", "/authorize", "/token", "/register", "/revoke", "/callback", "/healthz", ADMIN_PATH,
     DASHBOARD_SHOPS_PATH, DASHBOARD_INVITES_PATH, DASHBOARD_ORDERS_DAILY_PATH, DASHBOARD_RETURNS_DAILY_PATH,
     DASHBOARD_REASONS_PATH, DASHBOARD_SKU_SALES_PATH, DASHBOARD_PRODUCTS_PATH, DASHBOARD_SYNC_STATUS_PATH,
-    DASHBOARD_ADS_DAILY_PATH, "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+    DASHBOARD_ADS_DAILY_PATH, DASHBOARD_STOCK_PATH, "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
 })
 _SECURITY_HEADERS = {
@@ -363,6 +365,7 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_PRODUCTS_PATH, self.dashboard_products, methods=["GET"]),
             Route(DASHBOARD_SYNC_STATUS_PATH, self.dashboard_sync_status, methods=["GET"]),
             Route(DASHBOARD_ADS_DAILY_PATH, self.dashboard_ads_daily, methods=["GET"]),
+            Route(DASHBOARD_STOCK_PATH, self.dashboard_stock, methods=["POST"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1606,6 +1609,32 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
         if shop_id not in shops:
             return self._dashboard_json({"error": "shop_id must be a connected live shop."}, 400)
         return self._dashboard_json(await anyio.to_thread.run_sync(self.store_db.products, shop_id))
+
+    async def dashboard_stock(self, request: Request) -> Response:
+        from .policy import Policy
+        from .validation import validate_arguments
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        try:
+            shop_id, updates = parse_updates(await request.json())
+        except (ValueError, UnicodeError) as error:   # StockInputError and bad JSON are both ValueError
+            return self._dashboard_json({"error": str(error) if isinstance(error, StockInputError)
+                                         else "The body must be JSON."}, 400)
+        alias = next((alias for alias in self.registry.aliases
+                      if str(self.registry.store(alias).snapshot("shop").subject_id) == shop_id), None)
+        if shop_id not in shops or alias is None:
+            return self._dashboard_json({"error": "unknown shop"}, 404)
+        catalog = self.service.catalog
+        endpoint = catalog.get(catalog.name_map[UPDATE_STOCK_API],
+                               Policy("dashboard", allow_writes=frozenset({UPDATE_STOCK_API})))
+
+        async def execute(api_name, body):
+            validated, _ = validate_arguments(endpoint, {"request": body}, alias)
+            return await self.registry.transport(alias).execute(endpoint, validated)
+        results = await update_stock(execute, self.store_db, shop_id, updates)
+        logger.info("stock written through the dashboard API for shop %s: %d updates", alias, len(updates))
+        return self._dashboard_json({"results": results})
 
     async def dashboard_sync_status(self, request: Request) -> Response:
         denied, shops = await self._dashboard_store(request)

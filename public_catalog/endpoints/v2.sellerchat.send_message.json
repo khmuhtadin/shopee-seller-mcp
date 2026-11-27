@@ -1,0 +1,67 @@
+{
+  "api_name": "v2.sellerchat.send_message",
+  "auth_strategy": "shop",
+  "batch_failure_fields": [],
+  "batch_failure_paths": [],
+  "constraints": [],
+  "description": "Call the Shopee Open Platform v2.sellerchat.send_message endpoint.",
+  "effects": "write",
+  "encoding": "json",
+  "idempotent": false,
+  "implementation": "implemented",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "content": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "message_type": {
+        "enum": [
+          "text"
+        ],
+        "type": "string"
+      },
+      "to_id": {
+        "pattern": "^[1-9][0-9]*$",
+        "type": "string",
+        "x-wire-integer": true
+      }
+    },
+    "required": [
+      "to_id",
+      "message_type",
+      "content"
+    ],
+    "type": "object"
+  },
+  "method": "POST",
+  "module": "sellerchat",
+  "pagination_fields": [],
+  "path": "/api/v2/sellerchat/send_message",
+  "query_arrays": {},
+  "response_key": "response",
+  "response_schema": {
+    "additionalProperties": true,
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "retry_policy": {
+    "errors": [],
+    "max_attempts": 1,
+    "statuses": []
+  },
+  "review_status": "verified",
+  "sensitive_paths": [],
+  "tool_name": "v2_sellerchat_send_message"
+}

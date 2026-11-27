@@ -355,6 +355,9 @@
     "v2.sbs.get_fulfillment_mapping_inventory_list.json": "b5503b9570062404e8f820dc65be89bbde9fe7a953ba575841d7c9f3b1ca8f0b",
     "v2.sbs.get_stock_aging.json": "62f67b91b0ce3aa7518a84fee5092bf214d42411b2f6fbbdaf619e4c8f75c731",
     "v2.sbs.get_stock_movement.json": "999a5558174fbf2c48826042814a6ab5fa4d824aaa576b8b96e321b9f3a6077a",
+    "v2.sellerchat.get_conversation_list.json": "8eed6769cebc5f1126a4718ade4d7aa61d6638202dd8049d19c04bb92f3f2a1f",
+    "v2.sellerchat.get_message.json": "d42489643e59f7762e1b5aa1308b773279048f36599734e4cd7888806a90de00",
+    "v2.sellerchat.send_message.json": "2f8d99f3cb6b5ecceccc46ba5ed38ea82489dc34b3160f010980f5fd2ad40992",
     "v2.shop.get_authorised_reseller_brand.json": "0ca35ff0188d32259c75267cbcfced344df2353a35968b376a93206344b4ba41",
     "v2.shop.get_br_shop_onboarding_info.json": "b4830f93e55c7d33b14cf509ce25c52f3b74c611408d731e62636baa26b4f3b9",
     "v2.shop.get_profile.json": "e1ffcdc3b5fa78a090813bb3918b49fc576afa8514b0973cb1e5018feb71df55",
@@ -4456,6 +4459,33 @@
     {
       "api_name": "v2.business_insights.get_marketing_hot_listing",
       "exposure": "enabled",
+      "implementation": "implemented",
+      "specification": "verified",
+      "verification": [
+        "contract_passed"
+      ]
+    },
+    {
+      "api_name": "v2.sellerchat.get_conversation_list",
+      "exposure": "enabled",
+      "implementation": "implemented",
+      "specification": "verified",
+      "verification": [
+        "contract_passed"
+      ]
+    },
+    {
+      "api_name": "v2.sellerchat.get_message",
+      "exposure": "enabled",
+      "implementation": "implemented",
+      "specification": "verified",
+      "verification": [
+        "contract_passed"
+      ]
+    },
+    {
+      "api_name": "v2.sellerchat.send_message",
+      "exposure": "opt_in",
       "implementation": "implemented",
       "specification": "verified",
       "verification": [

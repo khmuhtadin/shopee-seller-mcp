@@ -74,6 +74,7 @@ from . import __version__
 from .http_auth import (DEFAULT_SCOPE, LOOPBACK_HOSTS, AuthStore, AuthStoreError, OAuthError, Principal,
                         hash_secret)
 from .store_reports import StoreDB, parse_range
+from .store_chat import NUMBER, SEND_API, ChatError, list_conversations, list_messages, send_text
 from .store_item import ITEM_ID, fetch_item
 from .store_live_stock import MAX_ITEMS, fetch_live_stock
 from .store_sync import SyncError
@@ -105,6 +106,9 @@ DASHBOARD_ITEM_PATH = DASHBOARD_API_PREFIX + "/item"
 DASHBOARD_LIVE_STOCK_PATH = DASHBOARD_API_PREFIX + "/live-stock"
 DASHBOARD_ADS_WRITE_PATH = DASHBOARD_API_PREFIX + "/ads-write"
 DASHBOARD_ADS_BALANCE_PATH = DASHBOARD_API_PREFIX + "/ads-balance"
+DASHBOARD_CHAT_CONVERSATIONS_PATH = DASHBOARD_API_PREFIX + "/chat/conversations"
+DASHBOARD_CHAT_MESSAGES_PATH = DASHBOARD_API_PREFIX + "/chat/messages"
+DASHBOARD_CHAT_SEND_PATH = DASHBOARD_API_PREFIX + "/chat/send"
 # Ads write endpoints the operator dashboard may call, one at a time, after a person approved the change there.
 ADS_WRITE_APIS = frozenset({
     "v2.ads.create_auto_product_ads", "v2.ads.create_manual_product_ads", "v2.ads.create_gms_product_campaign",
@@ -386,6 +390,9 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_LIVE_STOCK_PATH, self.dashboard_live_stock, methods=["GET"]),
             Route(DASHBOARD_ADS_WRITE_PATH, self.dashboard_ads_write, methods=["POST"]),
             Route(DASHBOARD_ADS_BALANCE_PATH, self.dashboard_ads_balance, methods=["GET"]),
+            Route(DASHBOARD_CHAT_CONVERSATIONS_PATH, self.dashboard_chat_conversations, methods=["GET"]),
+            Route(DASHBOARD_CHAT_MESSAGES_PATH, self.dashboard_chat_messages, methods=["GET"]),
+            Route(DASHBOARD_CHAT_SEND_PATH, self.dashboard_chat_send, methods=["POST"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1785,6 +1792,83 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
         rows.sort(key=lambda row: row["shop_name"])
         errors.sort(key=lambda row: row["shop_name"])
         return self._dashboard_json({"rows": rows, "errors": errors})
+
+    def _dashboard_execute(self, shop_id: str, shops: dict[str, str], writes: frozenset[str] = frozenset()):
+        """``execute(api_name, request)`` for one live shop (Shopee's raw answer), or ``None`` for an unknown shop."""
+        from .policy import Policy
+        from .validation import validate_arguments
+        alias = next((alias for alias in self.registry.aliases
+                      if str(self.registry.store(alias).snapshot("shop").subject_id) == shop_id), None)
+        if shop_id not in shops or alias is None:
+            return None
+        catalog = self.service.catalog
+
+        async def execute(api_name, body):
+            endpoint = catalog.get(catalog.name_map[api_name], Policy("dashboard", allow_writes=writes))
+            validated, _ = validate_arguments(endpoint, {"request": body}, alias)
+            return await self.registry.transport(alias).execute(endpoint, validated)
+        return execute
+
+    async def dashboard_chat_conversations(self, request: Request) -> Response:
+        """``{conversations, next_cursor}`` of one shop, newest first. Query: ``shop_id``, ``unread=1``, ``cursor``."""
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        query = request.query_params
+        cursor = query.get("cursor", "")
+        if cursor and not NUMBER.fullmatch(cursor):
+            return self._dashboard_json({"error": "cursor must be a numeric string."}, 400)
+        execute = self._dashboard_execute(query.get("shop_id", ""), shops)
+        if execute is None:
+            return self._dashboard_json({"error": "unknown shop"}, 404)
+        try:
+            return self._dashboard_json(await list_conversations(execute, unread=query.get("unread") == "1", cursor=cursor))
+        except (ChatError, TransportError) as error:
+            return self._dashboard_json({"error": str(error)}, 502)
+
+    async def dashboard_chat_messages(self, request: Request) -> Response:
+        """``{messages, next_offset}`` of one conversation, newest first. Query: ``shop_id``, ``conversation_id``, ``offset``."""
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        query = request.query_params
+        shop_id, conversation_id, offset = query.get("shop_id", ""), query.get("conversation_id", ""), query.get("offset", "")
+        if not NUMBER.fullmatch(conversation_id) or (offset and not NUMBER.fullmatch(offset)):
+            return self._dashboard_json({"error": "conversation_id and offset must be numeric strings."}, 400)
+        execute = self._dashboard_execute(shop_id, shops)
+        if execute is None:
+            return self._dashboard_json({"error": "unknown shop"}, 404)
+        try:
+            return self._dashboard_json(await list_messages(execute, shop_id, conversation_id, offset=offset))
+        except (ChatError, TransportError) as error:
+            return self._dashboard_json({"error": str(error)}, 502)
+
+    async def dashboard_chat_send(self, request: Request) -> Response:
+        """Sends one text reply: ``{shop_id, to_id, text}`` -> ``{message}``."""
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            return self._dashboard_json({"error": "The body must be JSON."}, 400)
+        if not isinstance(body, dict):
+            return self._dashboard_json({"error": "The body must be a JSON object."}, 400)
+        shop_id, to_id, text = str(body.get("shop_id", "")), str(body.get("to_id", "")), body.get("text")
+        if not NUMBER.fullmatch(to_id) or not isinstance(text, str) or not text.strip():
+            return self._dashboard_json({"error": "to_id must be a numeric string and text must not be empty."}, 400)
+        execute = self._dashboard_execute(shop_id, shops, frozenset({SEND_API}))
+        if execute is None:
+            return self._dashboard_json({"error": "unknown shop"}, 404)
+        try:
+            message = await send_text(execute, shop_id, to_id, text.strip())
+        except ChatError as error:
+            return self._dashboard_json({"error": str(error)}, 502)
+        except TransportError as error:
+            # The message may or may not have reached Shopee.
+            return self._dashboard_json({"error": f"request_failed: {error.kind}; check the chat before resending"}, 502)
+        logger.info("chat reply sent through the dashboard API for shop %s", shop_id)
+        return self._dashboard_json({"message": message})
 
     async def dashboard_sync_status(self, request: Request) -> Response:
         denied, shops = await self._dashboard_store(request)

@@ -1,0 +1,75 @@
+{
+  "api_name": "v2.sellerchat.get_conversation_list",
+  "auth_strategy": "shop",
+  "batch_failure_fields": [],
+  "batch_failure_paths": [],
+  "constraints": [],
+  "description": "Call the Shopee Open Platform v2.sellerchat.get_conversation_list endpoint.",
+  "effects": "read",
+  "encoding": "query",
+  "idempotent": true,
+  "implementation": "implemented",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "direction": {
+        "enum": [
+          "latest",
+          "older"
+        ],
+        "type": "string"
+      },
+      "next_timestamp_nano": {
+        "pattern": "^(0|[1-9][0-9]*)$",
+        "type": "string",
+        "x-wire-int64": true
+      },
+      "page_size": {
+        "maximum": 60,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "type": {
+        "enum": [
+          "all",
+          "pinned",
+          "unread"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "direction",
+      "type"
+    ],
+    "type": "object"
+  },
+  "method": "GET",
+  "module": "sellerchat",
+  "pagination_fields": [],
+  "path": "/api/v2/sellerchat/get_conversation_list",
+  "query_arrays": {},
+  "response_key": "response",
+  "response_schema": {
+    "additionalProperties": true,
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "retry_policy": {
+    "errors": [
+      "error_rate_limit",
+      "error_server"
+    ],
+    "max_attempts": 3,
+    "statuses": [
+      429,
+      502,
+      503,
+      504
+    ]
+  },
+  "review_status": "verified",
+  "sensitive_paths": [],
+  "tool_name": "v2_sellerchat_get_conversation_list"
+}

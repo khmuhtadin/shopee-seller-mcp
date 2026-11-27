@@ -1,0 +1,100 @@
+"""Offline tests for /api/dashboard/chat/*. Shopee is played by ``httpx.MockTransport``."""
+import json
+
+from test_admin_shops import base, clock  # noqa: F401
+from test_dashboard_api import AUTH
+from test_store_sync import Shopee, running
+
+CONVERSATIONS = "/api/dashboard/chat/conversations"
+MESSAGES = "/api/dashboard/chat/messages"
+SEND = "/api/dashboard/chat/send"
+
+
+class ChatShopee(Shopee):
+    def __init__(self):
+        super().__init__()
+        self.bodies = []   # JSON bodies of POST requests
+
+    def __call__(self, request):
+        if request.method == "POST":
+            self.bodies.append(json.loads(request.content))
+        return super().__call__(request)
+
+    def get_conversation_list(self, shop_id, params):
+        return {"page_result": {"page_size": 1, "more": True,
+                                "next_cursor": {"next_message_time_nano": "1730000000000000000", "conversation_id": "9"}},
+                "conversations": [{"conversation_id": "12345678901234567", "to_id": 777, "to_name": "budi",
+                                   "to_avatar": "", "shop_id": 111, "unread_count": 2, "pinned": False,
+                                   "latest_message_type": "text", "latest_message_content": {"text": "halo"},
+                                   "latest_message_from_id": 777, "last_message_timestamp": 1764200000123456789}]}
+
+    def get_message(self, shop_id, params):
+        return {"page_result": {"next_offset": "2312493915016954227", "page_size": 2}, "messages": [
+            {"message_id": "2", "from_id": 5, "to_id": 777, "from_shop_id": 111, "to_shop_id": 0, "message_type": "text",
+             "content": {"text": "siap kak"}, "conversation_id": "12345678901234567", "created_timestamp": 1764200100},
+            {"message_id": "1", "from_id": 777, "to_id": 5, "from_shop_id": 0, "to_shop_id": 111, "message_type": "image",
+             "content": {"url": "https://cf.shopee.co.id/file/x"}, "conversation_id": "12345678901234567",
+             "created_timestamp": 1764200000}]}
+
+    def send_message(self, shop_id, params):
+        return {"to_id": 777, "message_id": "3", "message_type": "text", "content": {"text": "ok"},
+                "conversation_id": "12345678901234567", "created_timestamp": 1764200200}
+
+
+async def test_conversations_newest_first_with_a_cursor(base, clock):
+    shopee = ChatShopee()
+    async with running(base, clock, shopee) as app:
+        response = await app.client.get(CONVERSATIONS, params={"shop_id": "111", "unread": "1"}, headers=AUTH)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"next_cursor": "1730000000000000000", "conversations": [{
+            "conversation_id": "12345678901234567", "to_id": "777", "to_name": "budi", "to_avatar": "",
+            "unread_count": 2, "pinned": False, "last_message_type": "text", "last_message_text": "halo",
+            "last_from_buyer": True, "last_message_at": 1764200000123}]}
+        sent = shopee.sent("get_conversation_list")[0]
+        assert (sent["direction"], sent["type"]) == ("latest", "unread")
+        await app.client.get(CONVERSATIONS, params={"shop_id": "111", "cursor": "1730000000000000000"}, headers=AUTH)
+        sent = shopee.sent("get_conversation_list")[1]
+        assert (sent["direction"], sent["type"], sent["next_timestamp_nano"]) == ("older", "all", "1730000000000000000")
+
+
+async def test_messages_mark_our_own_and_show_images(base, clock):
+    async with running(base, clock, ChatShopee()) as app:
+        response = await app.client.get(MESSAGES, params={"shop_id": "111", "conversation_id": "12345678901234567"},
+                                        headers=AUTH)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["next_offset"] == "2312493915016954227"
+        assert [(m["from_shop"], m["text"], m["image_url"], m["created_at"]) for m in body["messages"]] == [
+            (True, "siap kak", "", 1764200100000), (False, "", "https://cf.shopee.co.id/file/x", 1764200000000)]
+
+
+async def test_send_posts_one_text_message(base, clock):
+    shopee = ChatShopee()
+    async with running(base, clock, shopee) as app:
+        response = await app.client.post(SEND, json={"shop_id": "111", "to_id": "777", "text": "  ok  "}, headers=AUTH)
+        assert response.status_code == 200, response.text
+        assert response.json()["message"]["message_id"] == "3"
+        assert shopee.bodies == [{"to_id": 777, "message_type": "text", "content": {"text": "ok"}}]
+
+
+async def test_bad_input_and_unknown_shops_send_nothing(base, clock):
+    shopee = ChatShopee()
+    async with running(base, clock, shopee) as app:
+        assert (await app.client.post(SEND, json={"shop_id": "111", "to_id": "777", "text": " "}, headers=AUTH)).status_code == 400
+        assert (await app.client.post(SEND, json={"shop_id": "111", "to_id": "x", "text": "a"}, headers=AUTH)).status_code == 400
+        assert (await app.client.post(SEND, json={"shop_id": "999", "to_id": "777", "text": "a"}, headers=AUTH)).status_code == 404
+        assert (await app.client.get(MESSAGES, params={"shop_id": "111", "conversation_id": "x"}, headers=AUTH)).status_code == 400
+        assert shopee.requests == []
+
+
+async def test_a_shopee_error_is_502(base, clock):
+    shopee = ChatShopee()
+    shopee.fail = lambda shop_id, api, params: {"error": "error_permission", "message": "no", "request_id": "r"}
+    async with running(base, clock, shopee) as app:
+        response = await app.client.get(CONVERSATIONS, params={"shop_id": "111"}, headers=AUTH)
+        assert response.status_code == 502 and "error_permission" in response.json()["error"]
+
+
+async def test_the_dashboard_token_is_required(base, clock):
+    async with running(base, clock, ChatShopee()) as app:
+        assert (await app.client.get(CONVERSATIONS, params={"shop_id": "111"})).status_code == 401

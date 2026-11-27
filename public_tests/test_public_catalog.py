@@ -19,10 +19,10 @@ PUBLIC_ROOT = Path(__file__).resolve().parents[1] / "public_catalog"
 def test_public_catalog_is_self_contained_and_preserves_tool_coverage():
     catalog = Catalog(PUBLIC_ROOT)
     coverage = catalog.coverage()
-    assert (coverage["discovered"], coverage["active"], coverage["retired"]) == (450, 410, 40)
-    assert (coverage["implemented"], coverage["unresolved"]) == (406, 4)
-    assert len(catalog.endpoints) == 406
-    assert len(catalog.tools(Policy("test"))) == 237
+    assert (coverage["discovered"], coverage["active"], coverage["retired"]) == (453, 413, 40)
+    assert (coverage["implemented"], coverage["unresolved"]) == (409, 4)
+    assert len(catalog.endpoints) == 409
+    assert len(catalog.tools(Policy("test"))) == 239
 
 
 def test_public_catalog_has_no_copied_examples_or_private_references():

@@ -64,7 +64,7 @@ async def test_wildcard_lists_all_406_active_tools_and_preserves_effect_annotati
             page = await client.list_tools()
     tools = {tool.name: tool for tool in page.tools}
     assert page.next_cursor is None
-    assert len(tools) == 406
+    assert len(tools) == 409
     assert "v2_product_update_stock" in tools
     assert tools["v2_shop_get_shop_info"].annotations.read_only_hint is True
     assert tools["v2_shop_update_profile"].annotations.read_only_hint is False
@@ -150,8 +150,8 @@ async def test_wildcard_keeps_module_and_endpoint_filter_intersection(tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("allow_names,count", [
-    (["*"], 406),
-    (["v2.shop.update_profile", "v2.product.update_stock"], 239),
+    (["*"], 409),
+    (["v2.shop.update_profile", "v2.product.update_stock"], 241),
 ])
 async def test_check_accepts_wildcard_or_repeated_exact_write_names_offline(tmp_path, capsys, allow_names, count):
     path = tmp_path / ".env"

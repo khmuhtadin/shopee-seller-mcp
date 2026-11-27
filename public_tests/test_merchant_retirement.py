@@ -51,10 +51,10 @@ async def test_retired_merchant_tools_are_absent_and_direct_calls_never_reach_ht
         assert not any(name.startswith(("v2_global_product_", "v2_merchant_")) for name in names)
         assert "v2_shop_get_shop_info" in names
         if selection == "default":
-            assert len(names) == 237
+            assert len(names) == 239
             assert "v2_product_update_stock" not in names
         if selection == "explicit":
-            assert len(names) == 406
+            assert len(names) == 409
             assert "v2_product_update_stock" in names
         for entry in removed:
             params = CallToolRequestParams(name=catalog.name_map[entry["api_name"]], arguments={"request": {}})
@@ -66,11 +66,11 @@ async def test_retired_merchant_tools_are_absent_and_direct_calls_never_reach_ht
 
 def test_coverage_preserves_discovery_history_but_separates_retired_scope():
     coverage = Catalog().coverage()
-    assert coverage["discovered"] == 450
-    assert coverage.get("active") == 410
+    assert coverage["discovered"] == 453
+    assert coverage.get("active") == 413
     assert coverage.get("retired") == 40
     assert coverage.get("retired_implemented") == 38
-    assert coverage["implemented"] == coverage["contract_tested"] == 406
+    assert coverage["implemented"] == coverage["contract_tested"] == 409
     assert coverage["unresolved"] == 4
     assert not coverage["all_supported"]
 

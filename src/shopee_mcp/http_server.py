@@ -1827,19 +1827,24 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
             return self._dashboard_json({"error": str(error)}, 502)
 
     async def dashboard_chat_messages(self, request: Request) -> Response:
-        """``{messages, next_offset}`` of one conversation, newest first. Query: ``shop_id``, ``conversation_id``, ``offset``."""
+        """``{messages, next_offset}`` of one conversation, newest first.
+
+        Query: ``shop_id``, ``conversation_id``, ``offset``, ``latest_message_id`` (from the conversation list).
+        """
         denied, shops = await self._dashboard_store(request)
         if denied is not None:
             return denied
         query = request.query_params
         shop_id, conversation_id, offset = query.get("shop_id", ""), query.get("conversation_id", ""), query.get("offset", "")
-        if not NUMBER.fullmatch(conversation_id) or (offset and not NUMBER.fullmatch(offset)):
-            return self._dashboard_json({"error": "conversation_id and offset must be numeric strings."}, 400)
+        latest = query.get("latest_message_id", "")
+        if not NUMBER.fullmatch(conversation_id) or any(v and not NUMBER.fullmatch(v) for v in (offset, latest)):
+            return self._dashboard_json({"error": "conversation_id, offset and latest_message_id must be numeric strings."}, 400)
         execute = self._dashboard_execute(shop_id, shops)
         if execute is None:
             return self._dashboard_json({"error": "unknown shop"}, 404)
         try:
-            return self._dashboard_json(await list_messages(execute, shop_id, conversation_id, offset=offset))
+            return self._dashboard_json(await list_messages(execute, shop_id, conversation_id, offset=offset,
+                                                            latest_message_id=latest))
         except (ChatError, TransportError) as error:
             return self._dashboard_json({"error": str(error)}, 502)
 

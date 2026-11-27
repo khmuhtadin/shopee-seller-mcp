@@ -24,11 +24,19 @@ class ChatShopee(Shopee):
         return {"page_result": {"page_size": 1, "more": True,
                                 "next_cursor": {"next_message_time_nano": "1730000000000000000", "conversation_id": "9"}},
                 "conversations": [{"conversation_id": "12345678901234567", "to_id": 777, "to_name": "budi",
+                                   "latest_message_id": "2447710987178410353",
                                    "to_avatar": "", "shop_id": 111, "unread_count": 2, "pinned": False,
                                    "latest_message_type": "text", "latest_message_content": {"text": "halo"},
                                    "latest_message_from_id": 777, "last_message_timestamp": 1764200000123456789}]}
 
     def get_message(self, shop_id, params):
+        if params["conversation_id"] == "999":   # a chat holding only an order card
+            if "message_id_list" not in params:
+                return {"page_result": {"next_offset": "0", "page_size": 0}, "messages": []}
+            return {"page_result": {"next_offset": "0", "page_size": 1}, "messages": [
+                {"message_id": "2447710987178410353", "from_id": 777, "to_id": 5, "from_shop_id": 0, "to_shop_id": 111,
+                 "message_type": "order", "content": {"shop_id": 111, "order_sn": "251121ABC", "card_source": 1},
+                 "conversation_id": "999", "created_timestamp": 1764200000}]}
         return {"page_result": {"next_offset": "2312493915016954227", "page_size": 2}, "messages": [
             {"message_id": "2", "from_id": 5, "to_id": 777, "from_shop_id": 111, "to_shop_id": 0, "message_type": "text",
              "content": {"text": "siap kak"}, "conversation_id": "12345678901234567", "created_timestamp": 1764200100},
@@ -47,25 +55,39 @@ async def test_conversations_newest_first_with_a_cursor(base, clock):
         response = await app.client.get(CONVERSATIONS, params={"shop_id": "111", "unread": "1"}, headers=AUTH)
         assert response.status_code == 200, response.text
         assert response.json() == {"next_cursor": "1730000000000000000", "conversations": [{
-            "conversation_id": "12345678901234567", "to_id": "777", "to_name": "budi", "to_avatar": "",
+            "conversation_id": "12345678901234567", "to_id": "777", "latest_message_id": "2447710987178410353",
+            "to_name": "budi", "to_avatar": "",
             "unread_count": 2, "pinned": False, "last_message_type": "text", "last_message_text": "halo",
             "last_from_buyer": True, "last_message_at": 1764200000123}]}
         sent = shopee.sent("get_conversation_list")[0]
-        assert (sent["direction"], sent["type"]) == ("latest", "unread")
+        assert (sent["direction"], sent["type"]) == ("older", "unread") and "next_timestamp_nano" not in sent
         await app.client.get(CONVERSATIONS, params={"shop_id": "111", "cursor": "1730000000000000000"}, headers=AUTH)
         sent = shopee.sent("get_conversation_list")[1]
         assert (sent["direction"], sent["type"], sent["next_timestamp_nano"]) == ("older", "all", "1730000000000000000")
 
 
 async def test_messages_mark_our_own_and_show_images(base, clock):
-    async with running(base, clock, ChatShopee()) as app:
-        response = await app.client.get(MESSAGES, params={"shop_id": "111", "conversation_id": "12345678901234567"},
+    shopee = ChatShopee()
+    async with running(base, clock, shopee) as app:
+        response = await app.client.get(MESSAGES, params={"shop_id": "111", "conversation_id": "12345678901234567",
+                                                          "latest_message_id": "2"},
                                         headers=AUTH)
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["next_offset"] == "2312493915016954227"
         assert [(m["from_shop"], m["text"], m["image_url"], m["created_at"]) for m in body["messages"]] == [
             (True, "siap kak", "", 1764200100000), (False, "", "https://cf.shopee.co.id/file/x", 1764200000000)]
+        assert len(shopee.sent("get_message")) == 1   # not empty: no second request
+
+
+async def test_a_chat_with_only_an_order_card_is_read_by_its_latest_message_id(base, clock):
+    shopee = ChatShopee()
+    async with running(base, clock, shopee) as app:
+        response = await app.client.get(MESSAGES, params={"shop_id": "111", "conversation_id": "999",
+                                                          "latest_message_id": "2447710987178410353"}, headers=AUTH)
+        assert response.status_code == 200, response.text
+        assert [(m["type"], m["order_sn"], m["from_shop"]) for m in response.json()["messages"]] == [("order", "251121ABC", False)]
+        assert shopee.sent("get_message")[1]["message_id_list"] == "[2447710987178410353]"
 
 
 async def test_send_posts_one_text_message(base, clock):

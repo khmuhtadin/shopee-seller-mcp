@@ -17,6 +17,10 @@
         "type": "string",
         "x-wire-int64": true
       },
+      "message_id_list": {
+        "pattern": "^\\[[0-9]+(,[0-9]+)*\\]$",
+        "type": "string"
+      },
       "offset": {
         "pattern": "^(0|[1-9][0-9]*)$",
         "type": "string",

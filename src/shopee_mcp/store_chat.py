@@ -3,6 +3,7 @@
 Nothing is stored: every call asks Shopee directly. ``execute(api_name, request)`` returns Shopee's raw
 answer, as in the other dashboard helpers.
 """
+import json
 import re
 
 CONVERSATIONS_API = "v2.sellerchat.get_conversation_list"
@@ -26,6 +27,7 @@ async def _call(execute, api_name, request):
 
 def _conversation(row):
     return {"conversation_id": str(row["conversation_id"]), "to_id": str(row["to_id"]),
+            "latest_message_id": str(row.get("latest_message_id") or ""),
             "to_name": row.get("to_name") or "", "to_avatar": row.get("to_avatar") or "",
             "unread_count": row.get("unread_count") or 0, "pinned": bool(row.get("pinned")),
             "last_message_type": row.get("latest_message_type") or "",
@@ -35,23 +37,50 @@ def _conversation(row):
             "last_message_at": int(row.get("last_message_timestamp") or 0) // 1_000_000}
 
 
+def _text_of(kind, content, from_shop):
+    """The readable text of one message. Shopee has many card types; each keeps its words somewhere else."""
+    if content.get("messages"):   # bundle_message, bot_summary_bundle_msg
+        return "\n".join(m for m in content["messages"] if isinstance(m, str))
+    if kind == "notification":
+        return content.get("notification_for_sender" if from_shop else "notification_for_receiver") or ""
+    if kind == "faq_liveagent_prompt":
+        return next((t.get("text") for t in content.get("live_agent_text") or [] if t.get("text")), "")
+    if kind == "first_msg_item_rcmd":
+        return (content.get("title") or {}).get("text") or ""
+    if kind == "track_rr_status_card":
+        return (content.get("card_title_for_sender" if from_shop else "card_title_for_receiver") or {}).get("text") or ""
+    if kind == "out_of_stock_reminder_card":
+        return "Stok habis: " + ((content.get("product_info") or {}).get("name") or "")
+    if kind == "faq_type_bot_item_comparison":
+        return content.get("comparison_summary") or ""
+    if kind == "voucher":
+        return f"Voucher {content.get('voucher_code') or ''}".strip()
+    return content.get("text") or ""
+
+
 def _message(row, shop_id):
     content = row.get("content") or {}
-    text = content.get("text") or "\n".join(m for m in content.get("messages") or [] if isinstance(m, str))
-    return {"message_id": str(row["message_id"]), "type": row.get("message_type") or "",
-            "from_shop": str(row.get("from_shop_id")) == shop_id, "text": text,
-            "image_url": (content.get("url") or content.get("thumb_url") or "") if row.get("message_type") == "image" else "",
-            "item_id": str(content["item_id"]) if content.get("item_id") else "",
+    kind = row.get("message_type") or ""
+    from_shop = str(row.get("from_shop_id")) == shop_id
+    item_id = content.get("item_id") or (content.get("product_info") or {}).get("item_id")
+    order = content.get("order_detail") or {}
+    return {"message_id": str(row["message_id"]), "type": kind, "from_shop": from_shop,
+            "text": _text_of(kind, content, from_shop),
+            "image_url": (content.get("url") if kind == "image" else content.get("image_url")) or "",
+            "video_url": content.get("video_url") or "",
+            "item_id": str(item_id) if item_id else "",
             "order_sn": content.get("order_sn") or "",
+            "order_title": order.get("order_title") or "",
             # Shopee gives seconds here.
             "created_at": int(row.get("created_timestamp") or 0) * 1000}
 
 
 async def list_conversations(execute, *, unread=False, cursor=""):
     """Newest first. ``cursor`` is the ``next_cursor`` of the previous page."""
-    request = {"direction": "latest", "type": "unread" if unread else "all", "page_size": CONVERSATION_PAGE}
+    # "older" walks back from now (or from the cursor). "latest" walks forward from the oldest chats.
+    request = {"direction": "older", "type": "unread" if unread else "all", "page_size": CONVERSATION_PAGE}
     if cursor:
-        request.update(direction="older", next_timestamp_nano=cursor)
+        request["next_timestamp_nano"] = cursor
     response = await _call(execute, CONVERSATIONS_API, request)
     page = response.get("page_result") or {}
     more = bool(page.get("more"))
@@ -59,13 +88,21 @@ async def list_conversations(execute, *, unread=False, cursor=""):
             "next_cursor": str((page.get("next_cursor") or {}).get("next_message_time_nano") or "") if more else ""}
 
 
-async def list_messages(execute, shop_id, conversation_id, *, offset=""):
-    """Newest first. ``offset`` is the ``next_offset`` of the previous page."""
+async def list_messages(execute, shop_id, conversation_id, *, offset="", latest_message_id=""):
+    """Newest first. ``offset`` is the ``next_offset`` of the previous page.
+
+    A chat that holds only one card (an order or product card, a bot prompt) comes back empty from a plain
+    request; asking for its latest message by id returns it.
+    """
     request = {"conversation_id": conversation_id, "page_size": MESSAGE_PAGE}
     if offset:
         request["offset"] = offset
     response = await _call(execute, MESSAGES_API, request)
     rows = response.get("messages") or []
+    if not rows and not offset and latest_message_id:
+        response = await _call(execute, MESSAGES_API, {"conversation_id": conversation_id,
+                                                       "message_id_list": json.dumps([int(latest_message_id)])})
+        rows = response.get("messages") or []
     next_offset = str((response.get("page_result") or {}).get("next_offset") or "")
     return {"messages": [_message(row, shop_id) for row in rows],
             "next_offset": next_offset if rows and next_offset not in ("", "0") else ""}
@@ -74,5 +111,5 @@ async def list_messages(execute, shop_id, conversation_id, *, offset=""):
 async def send_text(execute, shop_id, to_id, text):
     response = await _call(execute, SEND_API, {"to_id": to_id, "message_type": "text", "content": {"text": text}})
     return {"message_id": str(response.get("message_id") or ""), "type": "text", "from_shop": True, "text": text,
-            "image_url": "", "item_id": "", "order_sn": "",
+            "image_url": "", "video_url": "", "item_id": "", "order_sn": "", "order_title": "",
             "created_at": int(response.get("created_timestamp") or 0) * 1000}

@@ -9,6 +9,7 @@ import re
 CONVERSATIONS_API = "v2.sellerchat.get_conversation_list"
 MESSAGES_API = "v2.sellerchat.get_message"
 SEND_API = "v2.sellerchat.send_message"
+READ_API = "v2.sellerchat.read_conversation"
 ORDER_API = "v2.order.get_order_detail"
 ORDER_SN = re.compile(r"[0-9A-Z]{6,32}")
 NUMBER = re.compile(r"[1-9][0-9]{0,18}")
@@ -131,3 +132,8 @@ async def order_card(execute, order_sn):
                        "price": round(item.get("model_discounted_price") or 0),
                        "image_url": (item.get("image_info") or {}).get("image_url") or ""}
                       for item in order.get("item_list") or []]}
+
+
+async def mark_read(execute, conversation_id, last_read_message_id):
+    """Marks the chat read on Shopee up to that message, so Seller Centre drops its unread count too."""
+    await _call(execute, READ_API, {"conversation_id": conversation_id, "last_read_message_id": last_read_message_id})

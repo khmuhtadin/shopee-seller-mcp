@@ -9,6 +9,7 @@ CONVERSATIONS = "/api/dashboard/chat/conversations"
 MESSAGES = "/api/dashboard/chat/messages"
 SEND = "/api/dashboard/chat/send"
 ORDER = "/api/dashboard/chat/order"
+READ = "/api/dashboard/chat/read"
 
 
 class ChatShopee(Shopee):
@@ -52,6 +53,9 @@ class ChatShopee(Shopee):
                                 "create_time": 1764200000, "item_list": [
                                     {"item_name": "Lampu Meja", "model_name": "Putih", "model_quantity_purchased": 2,
                                      "model_discounted_price": 79000.0, "image_info": {"image_url": "https://cf.shopee.co.id/file/a"}}]}]}
+
+    def read_conversation(self, shop_id, params):
+        return {}
 
     def send_message(self, shop_id, params):
         return {"to_id": 777, "message_id": "3", "message_type": "text", "content": {"text": "ok"},
@@ -142,3 +146,14 @@ async def test_an_order_card_shows_status_total_and_items(base, clock):
         assert shopee.sent("get_order_detail")[0]["response_optional_fields"] == "item_list,total_amount"
         assert (await app.client.get(ORDER, params={"shop_id": "111", "order_sn": "NOPE00"}, headers=AUTH)).status_code == 404
         assert (await app.client.get(ORDER, params={"shop_id": "111", "order_sn": "x;y"}, headers=AUTH)).status_code == 400
+
+
+async def test_read_marks_the_chat_read_on_shopee(base, clock):
+    shopee = ChatShopee()
+    async with running(base, clock, shopee) as app:
+        response = await app.client.post(READ, json={"shop_id": "111", "conversation_id": "12345678901234567",
+                                                      "last_read_message_id": "2447710987178410353"}, headers=AUTH)
+        assert response.status_code == 200, response.text
+        assert shopee.bodies == [{"conversation_id": 12345678901234567, "last_read_message_id": "2447710987178410353"}]
+        assert (await app.client.post(READ, json={"shop_id": "111", "conversation_id": "x", "last_read_message_id": "1"},
+                                      headers=AUTH)).status_code == 400

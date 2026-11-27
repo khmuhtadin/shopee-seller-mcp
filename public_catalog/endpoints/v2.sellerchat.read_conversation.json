@@ -1,0 +1,51 @@
+{
+  "api_name": "v2.sellerchat.read_conversation",
+  "auth_strategy": "shop",
+  "batch_failure_fields": [],
+  "batch_failure_paths": [],
+  "constraints": [],
+  "description": "Call the Shopee Open Platform v2.sellerchat.read_conversation endpoint.",
+  "effects": "write",
+  "encoding": "json",
+  "idempotent": false,
+  "implementation": "implemented",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "conversation_id": {
+        "pattern": "^(0|[1-9][0-9]*)$",
+        "type": "string",
+        "x-wire-int64": true
+      },
+      "last_read_message_id": {
+        "pattern": "^[1-9][0-9]*$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "conversation_id",
+      "last_read_message_id"
+    ],
+    "type": "object"
+  },
+  "method": "POST",
+  "module": "sellerchat",
+  "pagination_fields": [],
+  "path": "/api/v2/sellerchat/read_conversation",
+  "query_arrays": {},
+  "response_key": "response",
+  "response_schema": {
+    "additionalProperties": true,
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "retry_policy": {
+    "errors": [],
+    "max_attempts": 1,
+    "statuses": []
+  },
+  "review_status": "verified",
+  "sensitive_paths": [],
+  "tool_name": "v2_sellerchat_read_conversation"
+}

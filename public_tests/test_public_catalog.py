@@ -19,9 +19,9 @@ PUBLIC_ROOT = Path(__file__).resolve().parents[1] / "public_catalog"
 def test_public_catalog_is_self_contained_and_preserves_tool_coverage():
     catalog = Catalog(PUBLIC_ROOT)
     coverage = catalog.coverage()
-    assert (coverage["discovered"], coverage["active"], coverage["retired"]) == (453, 413, 40)
-    assert (coverage["implemented"], coverage["unresolved"]) == (409, 4)
-    assert len(catalog.endpoints) == 409
+    assert (coverage["discovered"], coverage["active"], coverage["retired"]) == (454, 414, 40)
+    assert (coverage["implemented"], coverage["unresolved"]) == (410, 4)
+    assert len(catalog.endpoints) == 410
     assert len(catalog.tools(Policy("test"))) == 239
 
 

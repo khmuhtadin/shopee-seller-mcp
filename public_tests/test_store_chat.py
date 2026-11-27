@@ -8,6 +8,7 @@ from test_store_sync import Shopee, running
 CONVERSATIONS = "/api/dashboard/chat/conversations"
 MESSAGES = "/api/dashboard/chat/messages"
 SEND = "/api/dashboard/chat/send"
+ORDER = "/api/dashboard/chat/order"
 
 
 class ChatShopee(Shopee):
@@ -43,6 +44,14 @@ class ChatShopee(Shopee):
             {"message_id": "1", "from_id": 777, "to_id": 5, "from_shop_id": 0, "to_shop_id": 111, "message_type": "image",
              "content": {"url": "https://cf.shopee.co.id/file/x"}, "conversation_id": "12345678901234567",
              "created_timestamp": 1764200000}]}
+
+    def get_order_detail(self, shop_id, params):
+        if params["order_sn_list"] != "251121ABC":
+            return {"order_list": []}
+        return {"order_list": [{"order_sn": "251121ABC", "order_status": "SHIPPED", "total_amount": 158000.0,
+                                "create_time": 1764200000, "item_list": [
+                                    {"item_name": "Lampu Meja", "model_name": "Putih", "model_quantity_purchased": 2,
+                                     "model_discounted_price": 79000.0, "image_info": {"image_url": "https://cf.shopee.co.id/file/a"}}]}]}
 
     def send_message(self, shop_id, params):
         return {"to_id": 777, "message_id": "3", "message_type": "text", "content": {"text": "ok"},
@@ -120,3 +129,16 @@ async def test_a_shopee_error_is_502(base, clock):
 async def test_the_dashboard_token_is_required(base, clock):
     async with running(base, clock, ChatShopee()) as app:
         assert (await app.client.get(CONVERSATIONS, params={"shop_id": "111"})).status_code == 401
+
+
+async def test_an_order_card_shows_status_total_and_items(base, clock):
+    shopee = ChatShopee()
+    async with running(base, clock, shopee) as app:
+        response = await app.client.get(ORDER, params={"shop_id": "111", "order_sn": "251121ABC"}, headers=AUTH)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"order_sn": "251121ABC", "status": "SHIPPED", "total": 158000, "created_at": 1764200000000,
+                                   "items": [{"name": "Lampu Meja", "variant": "Putih", "qty": 2, "price": 79000,
+                                              "image_url": "https://cf.shopee.co.id/file/a"}]}
+        assert shopee.sent("get_order_detail")[0]["response_optional_fields"] == "item_list,total_amount"
+        assert (await app.client.get(ORDER, params={"shop_id": "111", "order_sn": "NOPE00"}, headers=AUTH)).status_code == 404
+        assert (await app.client.get(ORDER, params={"shop_id": "111", "order_sn": "x;y"}, headers=AUTH)).status_code == 400

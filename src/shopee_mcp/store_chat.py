@@ -9,6 +9,8 @@ import re
 CONVERSATIONS_API = "v2.sellerchat.get_conversation_list"
 MESSAGES_API = "v2.sellerchat.get_message"
 SEND_API = "v2.sellerchat.send_message"
+ORDER_API = "v2.order.get_order_detail"
+ORDER_SN = re.compile(r"[0-9A-Z]{6,32}")
 NUMBER = re.compile(r"[1-9][0-9]{0,18}")
 CONVERSATION_PAGE = 30
 MESSAGE_PAGE = 50
@@ -113,3 +115,19 @@ async def send_text(execute, shop_id, to_id, text):
     return {"message_id": str(response.get("message_id") or ""), "type": "text", "from_shop": True, "text": text,
             "image_url": "", "video_url": "", "item_id": "", "order_sn": "", "order_title": "",
             "created_at": int(response.get("created_timestamp") or 0) * 1000}
+
+
+async def order_card(execute, order_sn):
+    """What an order card in a chat shows: status, total and the items with their photos. ``None`` if Shopee has no such order."""
+    response = await _call(execute, ORDER_API, {"order_sn_list": order_sn,
+                                                "response_optional_fields": "item_list,total_amount"})
+    order = next(iter(response.get("order_list") or []), None)
+    if order is None:
+        return None
+    return {"order_sn": order["order_sn"], "status": order.get("order_status") or "",
+            "total": round(order.get("total_amount") or 0), "created_at": int(order.get("create_time") or 0) * 1000,
+            "items": [{"name": item.get("item_name") or "", "variant": item.get("model_name") or "",
+                       "qty": item.get("model_quantity_purchased") or 0,
+                       "price": round(item.get("model_discounted_price") or 0),
+                       "image_url": (item.get("image_info") or {}).get("image_url") or ""}
+                      for item in order.get("item_list") or []]}

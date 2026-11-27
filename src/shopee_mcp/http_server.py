@@ -74,7 +74,7 @@ from . import __version__
 from .http_auth import (DEFAULT_SCOPE, LOOPBACK_HOSTS, AuthStore, AuthStoreError, OAuthError, Principal,
                         hash_secret)
 from .store_reports import StoreDB, parse_range
-from .store_chat import NUMBER, SEND_API, ChatError, list_conversations, list_messages, send_text
+from .store_chat import NUMBER, ORDER_SN, SEND_API, ChatError, list_conversations, list_messages, order_card, send_text
 from .store_item import ITEM_ID, fetch_item
 from .store_live_stock import MAX_ITEMS, fetch_live_stock
 from .store_sync import SyncError
@@ -109,6 +109,7 @@ DASHBOARD_ADS_BALANCE_PATH = DASHBOARD_API_PREFIX + "/ads-balance"
 DASHBOARD_CHAT_CONVERSATIONS_PATH = DASHBOARD_API_PREFIX + "/chat/conversations"
 DASHBOARD_CHAT_MESSAGES_PATH = DASHBOARD_API_PREFIX + "/chat/messages"
 DASHBOARD_CHAT_SEND_PATH = DASHBOARD_API_PREFIX + "/chat/send"
+DASHBOARD_CHAT_ORDER_PATH = DASHBOARD_API_PREFIX + "/chat/order"
 # Ads write endpoints the operator dashboard may call, one at a time, after a person approved the change there.
 ADS_WRITE_APIS = frozenset({
     "v2.ads.create_auto_product_ads", "v2.ads.create_manual_product_ads", "v2.ads.create_gms_product_campaign",
@@ -393,6 +394,7 @@ class ShopeeHTTPApp:
             Route(DASHBOARD_CHAT_CONVERSATIONS_PATH, self.dashboard_chat_conversations, methods=["GET"]),
             Route(DASHBOARD_CHAT_MESSAGES_PATH, self.dashboard_chat_messages, methods=["GET"]),
             Route(DASHBOARD_CHAT_SEND_PATH, self.dashboard_chat_send, methods=["POST"]),
+            Route(DASHBOARD_CHAT_ORDER_PATH, self.dashboard_chat_order, methods=["GET"]),
             Route("/healthz", self.healthz, methods=["GET"]),
         ]
         self.web = RequestBodyLimitMiddleware(Starlette(routes=routes, lifespan=lambda _app: self.run()), MAX_FORM_BYTES)
@@ -1847,6 +1849,25 @@ admin passphrase; their shops are added with automatic aliases you can rename ab
                                                             latest_message_id=latest))
         except (ChatError, TransportError) as error:
             return self._dashboard_json({"error": str(error)}, 502)
+
+    async def dashboard_chat_order(self, request: Request) -> Response:
+        """The order behind an order card in a chat: ``{order_sn, status, total, created_at, items}``. Query: ``shop_id``, ``order_sn``."""
+        denied, shops = await self._dashboard_store(request)
+        if denied is not None:
+            return denied
+        order_sn = request.query_params.get("order_sn", "")
+        if not ORDER_SN.fullmatch(order_sn):
+            return self._dashboard_json({"error": "order_sn is not valid."}, 400)
+        execute = self._dashboard_execute(request.query_params.get("shop_id", ""), shops)
+        if execute is None:
+            return self._dashboard_json({"error": "unknown shop"}, 404)
+        try:
+            order = await order_card(execute, order_sn)
+        except (ChatError, TransportError) as error:
+            return self._dashboard_json({"error": str(error)}, 502)
+        if order is None:
+            return self._dashboard_json({"error": "unknown order"}, 404)
+        return self._dashboard_json(order)
 
     async def dashboard_chat_send(self, request: Request) -> Response:
         """Sends one text reply: ``{shop_id, to_id, text}`` -> ``{message}``."""
